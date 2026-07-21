@@ -1,465 +1,254 @@
-# RFID Movement Auto Grouping – Solution Design
+# RFID Movement Auto Grouping — Phân tích & Các bước xử lý
 
-## 0. Context & Goal
-Hệ thống Inventory Management sử dụng RFID để ghi nhận việc thiết bị ra/vào kho. Mỗi lần RFID Reader đọc tag sẽ sinh ra Movement Log (Movement Event). Hàng chục nghìn logs/ngày gây tốn thời gian cho nhân viên trong việc tự gán mỗi log vào một Activity (Rental, Training, Maintenance, Internal Usage, Other).
-
-**Mục tiêu:** Tự động group các movement logs thành các **Activity Groups/Activity Proposals**, sau đó người dùng chỉ **Review & Confirm** (hoặc chỉnh sửa) thay vì xử lý từng log.
-
-**Dữ liệu hiện có (theo mô tả):**
-- Movement Log tối thiểu có:
-  - `tag` (ID tag/asset)
-  - `timestamp` (ngày/giờ)
-  - `direction`: `IN` / `OUT`
-  - `reader_location` (vị trí/door/zone)
-- Hạ tầng cửa:
-  - **2 cổng OUT** (OUT door A, OUT door B)
-  - **1 cổng IN** (IN door)
-- Mapping UPN:
-  - iPhone có **mã định danh (UPN/device id)**.
-  - UPN có thể gắn cho **nhiều Product**, mô tả “chuỗi 12 chữ số”.
-- Grouping:
-  - Group theo **UPN + date**
-  - Trong ngày đó: bao nhiêu product ra/vào
-  - Group theo **Asset + Activity + date**
-- Tracking theo Activity:
-  - `IN`, `OUT`, và `Return`
-  - **Return = IN** về mặt ý nghĩa (ví dụ mượn đồ xong trả lại thì “trả” được gắn Return)
-- Rule-based cần giải quyết scenario phức tạp:
-  - Ví dụ “một hộp sản phẩm đưa ra ngoài” gồm **100 assets** nhiều UPN khác nhau:
-    - có cái **đã tạo request**
-    - có cái **đã nhập hàng**
-    - có cái **đã xuất**
-    - phải phân biệt để group & đề xuất đúng Activity
+> Tài liệu này phân tích yêu cầu từ `Describle.md`, `Requirement.md`, `Dataset.md`
+> và trình bày giải pháp + **pipeline các bước xử lý** để tự động nhóm movement log
+> thành Activity, đề xuất loại hoạt động, cho nhân viên Review & Confirm.
 
 ---
 
-## 1. Business Analysis
+## 1. Tóm tắt bài toán
 
-### 1.1 Nên group movement logs theo tiêu chí nào?
-**Nguyên tắc:** Group theo “ngữ cảnh” (context) để giảm workload cho nhân viên và tăng độ chính xác.
+- **Input:** Hàng chục nghìn → hàng triệu `Movement Log` mỗi ngày. Mỗi log gồm:
+  `(Time, RFID Tag → Asset, Direction, Gate)`.
+- **Vấn đề:** Nhân viên phải xem từng log và tự gán vào Activity → tốn thời gian, dễ sai.
+- **Mục tiêu:** Hệ thống tự **group** log thành các Activity, **suggest** loại
+  (Rental / Training / Maintenance / Internal Usage / Other) kèm **confidence %**,
+  người dùng chỉ **Review → Confirm → Edit**.
 
-#### (A) Partition theo thời gian & thiết bị
-1. **Date partition**: xử lý theo từng ngày (theo yêu cầu).
-2. **UPN partition**: trong cùng một ngày, group theo từng UPN (iPhone/device id).
+### 1.1. Cách dự án đang tracking hiện tại (làm rõ)
 
-> Output UI có thể là: “Ngày 21/7 – UPN A – Activity Proposals”.
+- Dự án hiện **tracking theo từng loại Activity gồm 3 trạng thái: `IN`, `OUT`, `RETURN`.**
+  - `OUT` — món đồ được mang ra ngoài (ví dụ: cho mượn).
+  - `RETURN` — món đồ **được trả lại** sau khi đã `OUT`. Về mặt vật lý, hàng đi vào kho
+    nên **giống hướng của `IN`** — vì vậy trước đó ghi *"Return = IN"*.
+  - **Lưu ý về logic:** `RETURN` và `IN` **KHÁC nhau về mặt nghiệp vụ** dù cùng hướng đi vào:
+    - `IN` = hàng vào kho **không gắn với một lần OUT trước đó** (vd nhập hàng mới, hàng lần đầu vào).
+    - `RETURN` = hàng vào kho để **đóng (close) một lần OUT trước đó** → nó luôn phải
+      ghép cặp với một `OUT` đang mở (open movement). Đây là điểm khác biệt quan trọng
+      khi ghép cặp ở bước xử lý B3.
 
-#### (B) Truy vết theo cửa & thứ tự sự kiện
-3. **Reader location / door**: phân loại sự kiện đi từ/out và vào/in.
-4. **Sequence of events per asset**:
-   - Với mỗi `asset/tag`, cần dựng **timeline IN/OUT/Return** trong ngày (và có thể nhìn qua biên ngày nếu cần).
-5. **Activity boundaries**:
-   - Activity “Rental/Training/…” thường là một “đợt” (session/episode), trong đó nhiều assets được OUT ra rồi sau đó Return/IN lại.
+### 1.2. Cách dự án đang Group hiện tại (làm rõ)
 
-#### (C) Granularity Activity cho UI
-6. **Activity grouping theo Activity candidate + Asset set**:
-   - Một Activity proposal chứa tập assets thuộc UPN/date và có chung pattern sequence phù hợp với Activity type.
+- Dự án hiện **group theo `Asset` + `Activity` + `Date`** (không chỉ theo cặp IN/OUT thuần).
+- **Ví dụ:** Tại ngày **21/7**, **UPN A** có **2 Product / 2 Asset** cùng có activity là `OUT`
+  → hệ thống gom thành một nhóm, và **User sẽ Verify** hoạt động đó là `OUT` hay `Training`
+  (tức: hệ thống đề xuất loại, người dùng xác nhận / chỉnh lại).
+- Như vậy chiều **group by date** vẫn được giữ; auto-grouping bổ sung thêm việc **gợi ý
+  loại Activity + confidence** trên mỗi nhóm để user chỉ Review & Confirm.
 
-### 1.2 Những thông tin nào cần bổ sung nếu hệ thống chưa có?
-Movement logs hiện chỉ có tag/time/inout/location. Để phân biệt Rental vs Training vs Maintenance chính xác, thường cần thêm dữ liệu tham chiếu:
-
-1. **Asset registry / metadata**
-   - `asset_id/tag` mapping → loại thiết bị (camera/tripod/laptop…)
-   - loại tài sản có ảnh hưởng mạnh đến Activity candidate.
-2. **UPN-Product assignment**
-   - UPN/device id ↔ product(s)/asset(s) mapping “chuỗi 12 chữ số”.
-3. **Request / Order / Check-in-check-out records (nếu tồn tại)**
-   - trạng thái: request created / received / shipped/exported / returned.
-   - Thông tin này đặc biệt quan trọng cho scenario “hộp nhiều asset” có assets ở nhiều trạng thái.
-4. **Rules configuration**
-   - cấu hình whitelist/blacklist assets theo Activity
-   - cấu hình mapping door/location → kiểu hoạt động (mang tính nghiệp vụ).
-5. **Allowed windows / thresholds**
-   - thời gian tối đa giữa OUT và Return cho Rental/Training…
-   - ví dụ: Rental thường trả trong X giờ/ngày.
-
-Nếu hệ thống chưa có request/order, rule-based vẫn chạy được nhưng độ chính xác giảm; phần “Review & Confirm” sẽ gánh việc điều chỉnh.
+- **Bối cảnh mở rộng:** Lấn sân sang OMS; hạ tầng gồm 2 Cổng OUT + 1 Cổng IN;
+  1 UPN (mã định danh) có thể gắn nhiều product.
 
 ---
 
-## 2. Solution Design
+## 2. Business Analysis
 
-### 2.1 Approach tổng thể (Rule-based + Human-in-the-loop)
-Mô hình đề xuất:
-1. **Ingestion & Normalization**
-   - Chuẩn hoá movement events:
-     - chuẩn hoá `direction` từ door/location (nếu hệ thống chỉ gửi location)
-     - chuẩn hoá `tag` (asset id)
-2. **De-duplication & Sessionization**
-   - Xử lý duplicate reads (nhiều event cho cùng tag cùng door cùng khoảng thời gian)
-3. **Build per-Asset Timeline**
-   - Với mỗi `asset/tag` (trong UPN/date), dựng chuỗi event theo thứ tự thời gian:
-     - OUT events
-     - IN events
-     - xác định event IN nào là **Return** (IN sau OUT của cùng asset trong cùng episode)
-4. **Rule Engine để tạo Activity Candidates**
-   - Từ timeline + metadata + request status (nếu có), rule engine sinh ra:
-     - Activity type candidate
-     - confidence score
-     - lý do (explanation) cho UI
-5. **Cluster assets vào Activity Proposal**
-   - Gom assets cùng episode theo Activity candidate:
-     - cùng “episode window” (từ OUT time đến Return time hoặc end-of-day)
-     - cùng UPN + date partition
-6. **Human Review & Confirm**
-   - UI hiển thị proposal:
-     - Activity type (đề xuất)
-     - trạng thái tracking IN/OUT/Return cho từng asset
-     - list assets thành phần
-   - user Confirm/Adjust → ghi audit & feedback.
-7. **Learning / Feedback loop (tuỳ chọn)**
-   - Ghi lại rule outcome để tinh chỉnh threshold và mapping.
+### 2.1. Nên group theo tiêu chí nào?
 
-> Với requirement nhấn mạnh rule-based giải quyết scenario phát sinh, phần “Rule Engine” là lõi.
+Nhóm log dựa trên giả định: **các asset di chuyển cùng nhau trong một khoảng thời gian
+ngắn, qua cùng khu vực, thường thuộc cùng một hoạt động.**
+
+| Tiêu chí | Vai trò | Ghi chú |
+|---|---|---|
+| **Thời gian (time proximity)** | Chính | Các log cách nhau < ngưỡng gap (vd 5–15 phút) → cùng session |
+| **Direction (OUT/IN)** | Chính | Một activity = 1 lượt OUT (mượn/mang đi) + 1 lượt IN (trả về) |
+| **Gate / Zone** | Phụ | Cùng gate → khả năng cùng activity cao hơn |
+| **Asset Category** | Phụ (suggest type) | Camera+Tripod+Light+Mic → Rental; Laptop+Projector → Internal/Training |
+| **Người thực hiện (Operator/UPN)** | Bổ sung (cần thêm) | Ai quét thẻ ra vào — tăng độ chính xác lớn |
+| **Lịch sử (historical pattern)** | Bổ sung | Combo asset đã từng được confirm là gì |
+
+### 2.2. Thông tin cần bổ sung (hiện dataset chưa có)
+
+1. **Operator / User ID** tại thời điểm quét (badge người mang đồ ra/vào).
+2. **Request / Booking reference** (nếu đã có phiếu mượn / rental order) → map trực tiếp.
+3. **Zone / Location** chi tiết hơn Gate (kho A, phòng training…).
+4. **Asset metadata mở rộng:** giá trị, trạng thái (available/reserved/issued), owner team.
+5. **Reader ID + tín hiệu RSSI** để lọc duplicate và phát hiện reader lỗi.
+6. **Expected duration** theo loại activity (Rental thường nhiều ngày, Training trong ngày).
 
 ---
 
-### 2.2 Algorithm / Flow (pseudocode)
+## 3. Solution Design — Cách tiếp cận
 
-#### Step 1: Dedupe
-Input: raw movement events for (date).
-Output: canonical events.
+Đề xuất **Hybrid: Rule-based (lõi) + Scoring/ML (đề xuất type & confidence)**.
+Giai đoạn MVP dùng rule-based; về sau bổ sung ML học từ dữ liệu đã confirm.
 
-- Với cùng `tag + reader_location + direction` trong khoảng thời gian `Δt` (vd 2-5 giây):
-  - giữ lại 1 event (cái có timestamp “đại diện”, hoặc min/max tuỳ logic).
+- **Rule-based** — Ưu: minh bạch, dễ giải thích, không cần data train, deterministic.
+  Nhược: cứng nhắc, phải maintain rule khi phát sinh scenario mới.
+- **ML/Clustering** — Ưu: tự học pattern, thích nghi; đề xuất type tốt hơn khi có lịch sử.
+  Nhược: cần dữ liệu đã gán nhãn (từ các lần Confirm), khó giải thích, cold-start.
+- **Hybrid (chọn):** Rule để **gom nhóm** (grouping) + Model điểm số để **gán type + confidence**.
+  Feedback loop: mỗi lần user Confirm/Edit → làm training data cải thiện suggestion.
 
-#### Step 2: Partition & normalize
-- Partition theo `(UPN, date, asset/tag)`
-- Map `reader_location` → `door_type` (OUT_A / OUT_B / IN).
+---
 
-#### Step 3: Build timeline per asset
-Cho mỗi asset:
-- Sắp xếp events theo timestamp.
-- Xử lý “Return = IN”:
-  - Nếu trong timeline có một OUT trước đó (episode đang “active”), thì IN tiếp theo được gắn trạng thái `Return`.
-  - Nếu IN xuất hiện nhưng không có OUT tương ứng trong cửa sổ → gắn IN nhưng không coi là Return (edge case: missing IN/OUT).
-- Tạo “episodes”:
-  - episode bắt đầu tại OUT đầu tiên
-  - kết thúc tại Return (IN) hoặc end-of-day (nếu vẫn OUT chưa trả)
+## 4. CÁC BƯỚC XỬ LÝ (Processing Pipeline)
 
-#### Step 4: Rule engine – propose Activity type
-Rule input:
-- timeline summary: first_out_time, last_out_time, return_time(s), counts (num_out, num_return), duration
-- metadata: asset category/type; maybe request status for that asset/UPN
-- door usage pattern: OUT_A vs OUT_B; sequence pattern
-- optional: “box export” markers (nếu có)
+Đây là phần trọng tâm — pipeline từ raw log → Activity đề xuất.
 
-**Ví dụ rule features:**
-- `has_request_created` (true/false)
-- `has_received_input` (true/false) (đã nhập hàng)
-- `has_exported_out` (true/false)
-- `duration_out_to_return`
-- `asset_category_group`
-
-**Pseudocode rule:**
-```text
-for each asset episode in UPN/date:
-  candidateScores = {}
-
-  if asset_category in [camera, tripod, light] and duration_out_to_return within [rental_min, rental_max]:
-      add score to Rental
-
-  if door pattern indicates training bay OR assets include laptop/monitor group:
-      add score to Training
-
-  if asset_category in [device needing maintenance] OR request type is maintenance:
-      add score to Maintenance
-
-  if request/order absent but there is OUT from OUT doors and eventual Return within window:
-      add score to Internal Usage (low/medium confidence)
-
-  else:
-      add score to Other (fallback)
-
-  output proposal: (ActivityType, confidence, explanation)
+```
+Raw Movement Logs
+   │
+   ▼
+[B1] Ingestion & Normalize
+   │
+   ▼
+[B2] Deduplication (lọc duplicate reads)
+   │
+   ▼
+[B3] Pairing IN/OUT (ghép cặp ra–vào theo asset)
+   │
+   ▼
+[B4] Sessionization / Clustering (gom theo time + gate)
+   │
+   ▼
+[B5] Activity Type Suggestion + Confidence
+   │
+   ▼
+[B6] Edge-case Resolution (missing IN, cross-day, late join…)
+   │
+   ▼
+[B7] Persist "Draft Activity" → chờ Review
+   │
+   ▼
+[B8] Human Review → Confirm / Edit
+   │
+   ▼
+[B9] Feedback loop (cập nhật model + rule stats)
 ```
 
-#### Step 5: Cluster assets into Activity Proposal
-Trong cùng (UPN, date, ActivityType candidate):
-- Nếu assets có episode windows chồng lấp đáng kể (overlap threshold):
-  - gom vào cùng Activity proposal
-- Tránh gom các episode quá khác nhau:
-  - khoảng cách giữa OUT times > threshold → tách proposal
+### B1 — Ingestion & Normalize
+- Nhận log từ RFID Reader (batch/stream), chuẩn hóa timestamp về UTC.
+- Map `RFID Tag → Asset (Asset ID, Name, Category)` qua bảng master.
+- Validate: tag không tồn tại → đưa vào hàng "unknown tag" để xử lý riêng.
 
-#### Step 6: UI suggestion
-- Activity proposal hiển thị:
-  - ActivityType đề xuất + confidence
-  - tổng số assets
-  - timeline aggregate: OUT window, Return window
-  - expandable: asset-level tracking (IN/OUT/Return) và door details
+### B2 — Deduplication (Edge Case 1)
+- **Quy tắc:** với cùng `(tag, direction, gate)`, các read cách nhau
+  **≤ N giây** (vd 5s) được coi là **một** event → giữ read đầu tiên, gộp phần còn lại.
+- Kỹ thuật: debounce theo cửa sổ thời gian; có thể dùng RSSI/reader để chắc chắn.
+- Kết quả: mỗi asset chỉ còn 1 event OUT / 1 event IN cho mỗi lần di chuyển thực.
 
----
+### B3 — Pairing OUT ↔ RETURN
+- Phân biệt 3 trạng thái `IN` / `OUT` / `RETURN` (xem mục 1.1):
+  - `OUT` mở ra một **open movement** cho asset.
+  - `RETURN` **đóng** open movement gần nhất của chính asset đó → tạo cặp hoàn chỉnh.
+  - `IN` (nhập mới, không gắn OUT trước) **không** đóng cặp — xử lý như sự kiện nhập kho độc lập.
+- Sinh ra **Movement Pair** = `{asset, out_time, out_gate, return_time, return_gate, duration}`.
+- Nếu `OUT` chưa có `RETURN` → **open movement** (xử lý ở B6 — Missing IN/RETURN).
+- Nếu gặp `RETURN` mà không tìm thấy `OUT` mở tương ứng → flag "orphan return" để review.
 
-### 2.3 Giải thích ưu/nhược điểm
+### B4 — Sessionization / Clustering (Edge Case 3 & 4)
+- Sắp xếp các event OUT theo thời gian. Bắt đầu một **cluster** mới, tiếp tục gom
+  asset vào cluster nếu **gap thời gian với event trước ≤ ngưỡng** (vd 15 phút)
+  **và** cùng/liền kề gate.
+- **Late Join (EC3):** HDMI Cable OUT sau 32 phút vượt ngưỡng gap → tách activity riêng
+  (hoặc gợi ý "có thể thuộc Activity #1" với confidence thấp để user quyết).
+- **Different Gates (EC4):** khác gate → giảm điểm cùng-nhóm; cần thêm Operator/Request để
+  quyết định. Mặc định: khác gate + khác thời điểm → tách nhóm.
+- Output: mỗi cluster = một **Draft Activity** chứa danh sách asset.
 
-#### Ưu điểm
-- **Rule-based kiểm soát được nghiệp vụ**: phù hợp requirement “phải giải quyết scenario complex”.
-- **Có thể chạy offline/batch mỗi ngày** để xử lý hàng chục nghìn logs.
-- **Giải thích được** (explanation per rule) → UI có lý do để user tin tưởng.
-- **Human-in-the-loop** giúp cải thiện dần mà không cần huấn luyện ML sớm.
+### B5 — Activity Type Suggestion + Confidence
+- Chấm điểm mỗi cluster cho từng loại Activity dựa trên:
+  - Thành phần **Category** (Camera/Tripod/Light/Mic → Rental; Laptop/Projector → Internal/Training).
+  - **Duration** (ngắn trong ngày → Training/Internal; nhiều ngày → Rental).
+  - **Gate/Zone**, và **historical pattern** của combo asset đã confirm trước đó.
+- `confidence = softmax(score theo type)` → chọn type điểm cao nhất + %.
+- Ví dụ output khớp Dataset: Activity#1 Rental 96%, Activity#2 Internal Usage 89%, Activity#3 Training 92%.
 
-#### Nhược điểm
-- Rule phức tạp cho scenario “hộp nhiều asset/ nhiều UPN/ request states”.
-- Nếu dữ liệu request/order không đầy đủ → accuracy giảm.
-- Cần quản trị rule versioning và threshold tuning theo thời gian.
+### B6 — Edge-case Resolution
+| Edge case | Cách xử lý |
+|---|---|
+| **Duplicate reads (EC1)** | Đã lọc ở B2 (debounce theo tag+gate+time). |
+| **Missing IN (EC2)** | Movement để **Open / Outstanding**, đánh dấu "chưa trả"; cảnh báo nếu quá SLA; carry-over sang ngày sau. |
+| **Late Join (EC3)** | Gap > ngưỡng → tách nhóm; hoặc gợi ý ghép với confidence thấp. |
+| **Different Gates (EC4)** | Trừ điểm cùng-nhóm; cần Operator/Request để xác nhận. |
+| **Cross-day (EC5)** | Activity gắn theo **Movement Pair**, không giới hạn 1 ngày; group by "activity session" thay vì by-date thuần. Vẫn hiển thị được theo ngày. |
+| **Reader lỗi** | Phát hiện gap tín hiệu bất thường / read trùng liên tục → flag, không tự xóa dữ liệu. |
+| **Hộp 100 asset nhiều UPN, trạng thái khác nhau** | Reconcile với trạng thái asset (đã có request / đã nhập / đã xuất): asset đã có phiếu → gán theo phiếu; còn lại mới đưa vào suggestion. |
 
----
+### B7 — Persist Draft Activity
+- Lưu cluster + type đề xuất + confidence + danh sách log nguồn vào DB (status = `PENDING_REVIEW`).
 
-## 3. Database Design
+### B8 — Human Review → Confirm / Edit
+- UI hiển thị danh sách Draft Activity thay vì hàng trăm log.
+- User: **Confirm** (chốt), **Edit** (đổi type, thêm/bớt asset, tách/gộp activity), hoặc **Reject**.
 
-### 3.1 Tables đề xuất
-
-#### (1) movement_event (raw / canonical)
-- `id`
-- `tag` (asset id)
-- `timestamp`
-- `direction_raw` (nếu có)
-- `door_type` (OUT_A / OUT_B / IN)
-- `reader_location`
-- `uplink_batch_id` (để tracing ingestion)
-- `dedupe_group_key` + `deduped_at` (tuỳ chọn)
-
-#### (2) upn_device
-- `upn_id` (device/iPhone identifier)
-- `product_code` (chuỗi 12 chữ số) (nếu product code là string 12 số)
-- quan hệ mapping sang asset/product.
-
-#### (3) asset_registry
-- `asset_tag` / `asset_id`
-- `asset_category` (camera/tripod/laptop…)
-- metadata khác (optional)
-
-#### (4) asset_upn_mapping
-- `asset_tag`
-- `upn_id`
-- `valid_from`, `valid_to`
-- (giúp biết asset thuộc UPN nào trong thời gian nào)
-
-#### (5) activity_proposal
-- `id`
-- `activity_date`
-- `upn_id`
-- `activity_type_candidate` (Rental/Training/…)
-- `confidence`
-- `episode_window_start`, `episode_window_end` (hoặc OUT/Return window)
-- `explanation_json` (lý do)
-- `status`: `PENDING_REVIEW / CONFIRMED / REJECTED / ADJUSTED`
-- `created_at`
-
-#### (6) activity_proposal_item (asset-level tracking)
-- `proposal_id`
-- `asset_tag`
-- `episode_index` (nếu có multi episodes)
-- `tracking_out_times[]`
-- `tracking_in_times[]`
-- `tracking_return_times[]` (Return=IN) + mapping rule
-- `item_explanation_json`
-
-#### (7) grouping_run (batch)
-- `id`
-- `grouping_date`
-- `started_at`, `finished_at`
-- `rule_version`
-- `event_count`
-- `status`
-
-#### (8) confirmation_audit
-- `id`
-- `proposal_id`
-- `user_id`
-- `action`: CONFIRM / ADJUST / REJECT
-- `before_activity_type`, `after_activity_type`
-- `diff_json` (assets changed)
-- `timestamp`
-
-### 3.2 Indexing & Constraints
-- Index movement_event on `(tag, timestamp)`, `(door_type, timestamp)`.
-- Index activity_proposal on `(activity_date, upn_id, status)`.
-- Unique dedupe key nếu có để đảm bảo idempotency cho ingestion & dedupe.
+### B9 — Feedback Loop
+- Mỗi Confirm/Edit ghi lại làm nhãn → cập nhật thống kê rule + train lại model gợi ý type.
+- Theo thời gian, confidence tăng, số lần phải Edit giảm.
 
 ---
 
-## 4. API Design
+## 5. Database Design (rút gọn)
 
-### 4.1 Grouping APIs
-1. **POST** `/api/grouping/runs`
-   - Body: `{ date: "YYYY-MM-DD", upnId?: string, scope?: "all" }`
-   - Action: chạy batch grouping cho date (hoặc theo UPN)
-   - Response: `{ runId }`
-
-2. **GET** `/api/grouping/runs/{runId}`
-   - Trả trạng thái, số lượng proposals/items.
-
-### 4.2 Retrieve proposals for review
-3. **GET** `/api/proposals?date=YYYY-MM-DD&upnId=...&status=PENDING_REVIEW`
-   - Response: list Activity proposals summary (id, activity_type, confidence, asset count)
-
-4. **GET** `/api/proposals/{proposalId}`
-   - Response: chi tiết proposal + items + timeline tracking.
-
-### 4.3 Review & confirm
-5. **POST** `/api/proposals/{proposalId}/confirm`
-   - Body: `{ confirmedActivityType?: string }`
-   - Ghi audit và update status CONFIRMED
-
-6. **POST** `/api/proposals/{proposalId}/adjust`
-   - Body:
-     ```json
-     {
-       "activityType": "Rental",
-       "items": [
-         { "assetTag": "A001", "trackingOverride": "RETURN|IN|OUT", "notes": "..." }
-       ]
-     }
-     ```
-   - Update status ADJUSTED + audit.
-
-7. **POST** `/api/proposals/{proposalId}/reject`
-   - Body: `{ reason: "..." }`
-
-### 4.4 Explanation & debug
-8. **GET** `/api/proposals/{proposalId}/explain`
-   - Trả `explanation_json` từng rule đã áp dụng.
+```
+assets(id, rfid_tag, name, category, status, ...)
+gates(id, name, type[IN|OUT], zone_id)
+movement_logs(id, tag, asset_id, direction, gate_id, ts, reader_id, rssi, is_duplicate, dedup_group_id)
+movement_pairs(id, asset_id, out_log_id, in_log_id, out_ts, in_ts, duration, status[OPEN|CLOSED])
+activities(id, date, type_suggested, type_confirmed, confidence, status[PENDING|CONFIRMED|REJECTED], operator_id, request_ref)
+activity_items(id, activity_id, asset_id, movement_pair_id)
+activity_feedback(id, activity_id, old_type, new_type, action, user_id, ts)  -- training data
+activity_types(id, name)  -- Rental, Training, Maintenance, Internal Usage, Other
+```
 
 ---
 
-## 5. UI/Wireframe
+## 6. API Design (chính)
 
-### 5.1 Web Review Screen (dành cho nhân viên)
-**Trang: /review?date=YYYY-MM-DD&upnId=...**
-- Header:
-  - Date picker
-  - UPN dropdown (hoặc “All UPN”)
-  - Button: “Run grouping” (admin) / “Refresh proposals”
-
-- Panel danh sách Activity Proposals:
-  - Card/Row mỗi proposal:
-    - Activity type (đề xuất)
-    - Confidence bar (vd 95%)
-    - Asset count
-    - Time window (OUT → Return/end)
-    - Status badge: PENDING / CONFIRMED
-
-- Click vào proposal → mở drawer/modal:
-  - Tab 1: **Overview**
-    - Activity type đề xuất
-    - Explanation “vì sao hệ thống chọn”
-  - Tab 2: **Assets (table)**
-    - asset tag
-    - category
-    - trạng thái tracking: OUT/IN/Return
-    - timestamps
-  - Tab 3: **Timeline**
-    - timeline theo thứ tự thời gian cho UPN/date
-  - Bottom actions:
-    - Confirm
-    - Adjust (select activity type, override items)
-    - Reject
-
-### 5.2 Mobile/Scanning flow (tuỳ dự án)
-- Khi người dùng quét RFID tại cổng:
-  - movement events được gửi lên backend ngay.
-- Nhân viên/giám sát có thể xem proposals theo ngày.
+| Method | Endpoint | Mục đích |
+|---|---|---|
+| `POST` | `/api/movements/ingest` | Nhận batch log từ reader |
+| `POST` | `/api/grouping/run` | Chạy pipeline B2–B7 cho một khoảng thời gian |
+| `GET` | `/api/activities?date=&status=` | Danh sách Draft Activity để review |
+| `GET` | `/api/activities/:id` | Chi tiết activity + log nguồn |
+| `POST` | `/api/activities/:id/confirm` | Confirm (kèm type nếu chỉnh) |
+| `PATCH` | `/api/activities/:id` | Edit: đổi type, thêm/bớt asset, split/merge |
+| `POST` | `/api/activities/:id/reject` | Reject |
+| `GET` | `/api/movements/outstanding` | Asset chưa trả (missing IN) |
 
 ---
 
-## 6. Edge Cases
+## 7. UI / Wireframe (mô tả)
 
-### 6.1 Duplicate reads
-- Nhiều lần đọc cùng tag do antenna/motion.
-- Xử lý:
-  - dedupe theo `tag + door_type + time window`.
-  - giữ event đại diện để không “phình” OUT/IN counts.
-
-### 6.2 Missing IN/OUT
-- Case: asset OUT nhưng không thấy IN trong cùng ngày.
-- Rule:
-  - tạo episode kết thúc tại end-of-day (pending return).
-  - Activity proposal có thể vẫn được tạo (confidence thấp hơn).
-- Case: asset IN nhưng không có OUT trong ngày.
-  - có thể là:
-    - đã OUT ngày trước → cần nhìn qua biên ngày (lookback window).
-    - hoặc đọc sai/return nhầm → UI cần giải thích.
-
-### 6.3 Assets đi nhiều đợt trong ngày
-- Một asset có thể OUT→Return→OUT→Return trong cùng date.
-- Phải tạo **nhiều episode per asset**.
-- Khi cluster assets thành proposal:
-  - chỉ gom theo episode windows tương ứng.
-
-### 6.4 Reader lỗi / mất kết nối
-- Movement events bị gap.
-- Rule-based:
-  - confidence giảm khi có “incomplete timeline”.
-  - UI hiển thị “partial data warning”.
-
-### 6.5 Scenario complex: “Một hộp nhiều asset, nhiều UPN khác nhau”
-Tình huống:
-- Một lần “export hộp” có thể làm nhiều asset OUT cùng lúc.
-- Assets có thể ở các trạng thái:
-  - đã tạo request (planned export)
-  - đã nhập hàng (received but not exported yet)
-  - đã xuất rồi
-- Cách xử lý đề xuất:
-  1. Dựng timeline per asset/UPN trong date.
-  2. Với từng asset episode:
-     - rule engine dựa trên:
-       - existence of request/inventory events (nếu có)
-       - pattern OUT door selection & timestamps
-       - asset category mix
-  3. Cluster theo Activity candidate và episode window overlap:
-     - Assets “đúng đợt xuất hộp” có OUT times đồng pha → gom chung proposal.
-  4. Nếu trong cùng UPN/date có nhiều “đợt”:
-     - tách proposal theo OUT window.
-  5. Nếu assets thuộc nhiều UPN:
-     - partition theo UPN vẫn đúng yêu cầu; mỗi UPN có proposals riêng.
-- Kết quả UI:
-  - nhân viên review theo UPN/date sẽ thấy “Activity #k” tương ứng,
-  - mỗi proposal hiển thị subset assets thuộc đợt export.
-
-### 6.6 Return = IN nhưng ngữ nghĩa khác
-- Trong timeline theo Activity:
-  - IN sau một OUT active episode → Return
-  - IN không có OUT active → IN “không phải Return” (cần ghi warning)
+```
+┌───────────────────────────────────────────────┐
+│  Activities to Review        [Date: 21/07] ▼   │
+├───────────────────────────────────────────────┤
+│  ▸ Activity #1   Rental        96%   [Confirm] │
+│      Camera Sony FX3, Tripod, LED, Mic         │
+│      OUT 08:00 Gate A → IN 13:10 Gate A         │
+│      [Edit type] [Split] [Reject]              │
+│  ▸ Activity #2   Internal Usage 89%  [Confirm] │
+│      Laptop Dell XPS, Projector Epson          │
+│  ▸ Activity #3   Training       92%  [Confirm] │
+│  ⚠ Outstanding: Monitor Dell 27 (OUT, no IN)   │
+└───────────────────────────────────────────────┘
+```
+- Danh sách card gấp/mở; badge confidence màu (xanh cao / vàng thấp).
+- Bulk action: "Confirm all > 90%".
 
 ---
 
-## 7. Scalability
+## 8. Scalability (hàng triệu log/ngày)
 
-Nếu hệ thống xử lý **hàng triệu movement logs mỗi ngày**:
-
-### 7.1 Partition & Storage
-- Partition dữ liệu theo `activity_date`.
-- Sharding theo `tag` hoặc `upn_id` (tuỳ query patterns).
-- Index tối thiểu cho dedupe & timeline build:
-  - `(tag, timestamp)` và `(door_type, timestamp)`.
-
-### 7.2 Processing: Batch + Queue + Idempotency
-- Dùng background workers:
-  - “grouping run” cho từng date partition.
-- Idempotency:
-  - dedupe_group_key giúp không tạo proposals trùng.
-- Parallelism:
-  - xử lý theo `(upn_id, date)` hoặc `(tag-range, date)`.
-
-### 7.3 Incremental grouping
-- Thay vì chạy lại toàn bộ ngày:
-  - chỉ regroup cho range mới (ví dụ events đến muộn).
-- Maintain materialized summaries:
-  - asset-level timeline summary table/cached view để rule engine đọc nhanh.
-
-### 7.4 Caching & Explain payload control
-- UI không cần timeline chi tiết cho mọi proposal:
-  - trả summary trước
-  - fetch chi tiết khi mở proposal.
+- **Ingestion:** message queue (Kafka) + consumer; ghi log dạng append-only.
+- **Xử lý:** stream/micro-batch theo cửa sổ thời gian; dedup & sessionization stateful
+  (theo tag/gate) — song song hóa theo **partition = gate/zone**.
+- **Storage:** partition `movement_logs` theo ngày; index `(tag, ts)`, `(gate, ts)`;
+  dữ liệu cũ chuyển sang cold storage.
+- **Grouping job:** chạy incremental theo cửa sổ, không quét lại toàn bộ.
+- **Serving:** Draft Activity lưu bảng nhỏ đã tổng hợp → UI nhanh, không đọc raw log.
+- **Cache** kết quả suggestion; model gợi ý type chạy async, không chặn ingest.
 
 ---
 
-## 8. Summary of Deliverables Mapping
-- **Business Analysis:** tiêu chí group UPN/date, door/location, asset timeline, và yêu cầu dữ liệu bổ sung.
-- **Solution Design:** pipeline rule-based + dedupe + sessionization + clustering + human review.
-- **Database Design:** movement_event, upn/asset mapping, activity_proposal + proposal items + audit + grouping_run.
-- **API Design:** run grouping, list proposals, get details, confirm/adjust/reject, explain.
-- **UI/Wireframe:** màn review proposals theo UPN/date với bảng assets + timeline và nút confirm.
-- **Edge Cases:** duplicate, missing IN/OUT, multi episodes, reader lỗi, scenario hộp nhiều asset.
-- **Scalability:** partition theo date, batch/queue, indexing, incremental grouping.
+## 9. Khuyến nghị lộ trình MVP (React + NodeJS)
+
+1. Backend NodeJS: ingest dataset mẫu → chạy pipeline B2–B5 (rule-based) → xuất Draft Activity.
+2. Web React: màn Review hiển thị Activity + confidence, nút Confirm/Edit.
+3. Xử lý đủ 5 edge case trong Dataset.md để demo.
+4. Ghi feedback khi Confirm/Edit → chuẩn bị cho ML giai đoạn sau.
+```
+
+*Tài liệu phục vụ mục tiêu: xây Sample MVP demo trên Web.*
