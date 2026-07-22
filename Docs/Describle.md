@@ -7,13 +7,13 @@ Lấn sân sang OMS ( dự án để chạy được 4-5 năm rồi )
 
 
 Mô tả: 
-Iphone Có mã định danh. mã này sẽ gắn cho nhiều product gồm chuỗi 12 chữ số. 
-Mô hình log
-- Tag gì, ghi nhận ngày nào, out hay in, ghi nhận vị trí của nó thôi
-2 Cổng Out và 1 Cổng IN
+Iphone Có mã định danh. mã này sẽ gắn cho nhiều product là chuỗi 12 chữ số. 
+Mô hình log đang hoạt động hiện tại:
+- Tag gì, ghi nhận ngày nào, out hay in, ghi nhận vị trí của nó
 
-Group By UPN, group by theo date. Trong ngày hôm đó có bao nhiêu sản phẩm ra vào trong ngày
-Group theo Asset, Activity và theo date
+Hệ thống đang bao gồm 2 Cổng Out và 1 Cổng IN
+
+Group By UPN, group by  date. Trong ngày hôm đó có bao nhiêu sản phẩm ra vào trong ngày. Group theo Asset, Activity và theo date
 Ví dụ: Tại ngày 21/7, UPN A có 2 Product 2 asset có activies là OUT, User sẽ Verify hoạt động là OUT hoặc Training
 
 Tracking Theo từng lại Acitvity. IN, OUT và Return. Return có nghĩa là IN. ví dụ là mượn đồ xong trả đồ lại thì lại là Return

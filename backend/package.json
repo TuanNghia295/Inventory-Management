@@ -1,16 +1,25 @@
 {
   "name": "rfid-grouping-backend",
-  "version": "0.1.0",
-  "description": "RFID Movement Auto Grouping - MVP backend (NodeJS/Express)",
+  "version": "0.2.0",
+  "description": "RFID Movement Auto Grouping - backend (NodeJS/Express + Kafka + PostgreSQL)",
   "type": "module",
   "main": "src/server.js",
   "scripts": {
+    "db:up": "docker compose -f ../docker-compose.yml up -d --wait postgres kafka && docker compose -f ../docker-compose.yml up -d kafka-ui",
+    "db:down": "docker compose -f ../docker-compose.yml down",
+    "migrate": "node src/db/migrate.js",
+    "prestart": "npm run db:up && npm run migrate",
     "start": "node src/server.js",
+    "predev": "npm run db:up && npm run migrate",
     "dev": "node --watch src/server.js",
+    "consumer": "node src/kafka/consumer.js",
+    "seed:produce": "node src/kafka/seedProducer.js",
     "test": "node --test"
   },
   "dependencies": {
     "cors": "^2.8.5",
-    "express": "^4.19.2"
+    "express": "^4.19.2",
+    "kafkajs": "^2.2.4",
+    "pg": "^8.12.0"
   }
 }

@@ -2,8 +2,12 @@
 
 > Tài liệu tổng hợp toàn bộ: phân tích yêu cầu, business analysis, solution design,
 > pipeline xử lý, database (ER + DDL), API, UI, edge cases, scalability và MVP.
-> Gộp từ: `Requirement.md`, `Describle.md`, `Dataset.md`, `Solution.md`,
-> `Database_And_Flow.md`, `Scalability.md`.
+> Nguồn: `Requirement.md`, `Describle.md`, `Dataset.md` (đã gộp cả `Solution.md`,
+> `Database_And_Flow.md`, `Scalability.md` — nay bỏ). Thiết kế chuyên sâu:
+> `PurposeEvents_Design.md`, `Inconsistencies.md`.
+>
+> **Mô hình chuẩn:** UPN = mã 12 số của *nhóm product*; group theo **UPN + Date**;
+> activity type đến từ **Purpose Event** (link UPN+Date), rule-based chỉ là fallback.
 
 ---
 
@@ -58,12 +62,42 @@ UI/Wireframe · Edge Cases · Scalability.
   - `RETURN` = hàng vào kho để **đóng (close) một lần OUT trước đó** → luôn phải ghép cặp
     với một `OUT` đang mở. Đây là điểm mấu chốt khi ghép cặp ở bước B3.
 
-### 2.2. Cách Group hiện tại — theo `Asset` + `Activity` + `Date`
+- **Tác động lên số lượng tồn (on-hand quantity):**
 
-- **Ví dụ:** Ngày **21/7**, **UPN A** có **2 Product / 2 Asset** cùng activity `OUT`
-  → hệ thống gom thành một nhóm, **User Verify** hoạt động là `OUT` hay `Training`
-  (hệ thống đề xuất, người dùng xác nhận/chỉnh).
-- Auto-grouping bổ sung thêm **gợi ý loại Activity + confidence** trên mỗi nhóm.
+  | Direction | Cơ chế vật lý | Số lượng |
+  |---|---|---|
+  | `IN` | Quét thẻ bằng thiết bị scan để **thêm vào** | **+1** |
+  | `OUT` | Đi ngang thiết bị cổng (mang ra) | **−1** |
+  | `RETURN` | Đi ngang cổng, **trả lại** (về số lượng = `IN`) | **+1** |
+
+  → `on_hand = Σ(IN) + Σ(RETURN) − Σ(OUT)`. Trong MVP tính theo **trạng thái mới nhất của
+  mỗi asset** (asset đang trong kho = +1) để **miễn nhiễm duplicate reads** và không cần tồn
+  đầu kỳ; hiển thị on-hand theo **UPN + tổng** (`GET /api/inventory`). Asset có `OUT` chưa
+  được `RETURN` đóng = **đang ở ngoài** (trùng danh sách Outstanding).
+
+### 2.2. Cách Group hiện tại — theo `UPN` + `Date`
+
+- **UPN là mã định danh 12 số của một *nhóm product* (giống SKU/model), KHÔNG phải ID của
+  tag trên từng thiết bị.** Một UPN gom **nhiều Asset vật lý**, mỗi asset có RFID tag riêng
+  nhưng cùng chung một UPN.
+- **Tiêu chí group chính:** `UPN + Date` (mỗi ngày, một UPN có bao nhiêu asset ra/vào →
+  gom thành nhóm). Time-proximity + gate chỉ đóng vai trò tie-breaker khi tách phiên.
+- **Ví dụ:** Ngày **21/7**, **UPN A** có **2 Product / 2 Asset** cùng chiều `OUT`
+  → hệ thống gom thành một nhóm và **đề xuất loại Activity + confidence**; **User Verify /
+  Confirm / Edit**.
+
+### 2.3. Activity Type đến từ **Purpose Event**, KHÔNG suy ra từ Direction
+
+- `IN` / `OUT` / `RETURN` chỉ mô tả **chuyển động vật lý** — không phải loại activity.
+- Loại activity (`Rental` / `Training` / `Maintenance` / `Internal Usage` / `Other`) đến từ
+  một **dataset nghiệp vụ riêng — Purpose Event** (đơn thuê, yêu cầu dùng nội bộ, lịch
+  training, phiếu bảo trì…). Mỗi event mang **mục đích + UPN + ngày**.
+- Pipeline **link** cụm movement với purpose event theo `(UPN + Date)`:
+  - **Match** → type lấy từ event, `type_source = EVENT`, confidence cao (≈0.98).
+  - **Không match** → fallback **rule-based** (§5 B5), `type_source = RULE` để user chú ý verify.
+- Chi tiết: [`PurposeEvents_Design.md`](./PurposeEvents_Design.md);
+  các mâu thuẫn giữa `Describle.md` ↔ `Requirement.md` ↔ `Dataset.md`:
+  [`Inconsistencies.md`](./Inconsistencies.md).
 
 ---
 
@@ -76,17 +110,19 @@ thường thuộc cùng một hoạt động.**
 
 | Tiêu chí | Vai trò | Ghi chú |
 |---|---|---|
-| **Thời gian (time proximity)** | Chính | Log cách nhau < ngưỡng gap (5–15 phút) → cùng session |
-| **Direction (OUT/RETURN)** | Chính | Một activity = 1 lượt OUT + 1 lượt RETURN |
+| **UPN (nhóm product)** | **Chính** | Khóa gom nhóm: `UPN + Date` |
+| **Thời gian (time proximity)** | Phụ (tách phiên) | Log cách nhau < ngưỡng gap (5–15 phút) → cùng session |
+| **Direction (OUT/RETURN)** | Ghép cặp | Xác định pairing OUT↔RETURN, **không** quyết định type |
 | **Gate / Zone** | Phụ | Cùng gate → khả năng cùng activity cao hơn |
-| **Asset Category** | Phụ (suggest type) | Camera+Tripod+Light+Mic → Rental; Laptop+Projector → Internal/Training |
-| **Operator / UPN** | Bổ sung (cần thêm) | Ai quét thẻ ra vào — tăng độ chính xác lớn |
+| **Purpose Event (link UPN+Date)** | **Chính (quyết định type)** | Nguồn nghiệp vụ mang mục đích → type + confidence cao |
+| **Asset Category** | Fallback suggest type | Khi không có event: Camera+Tripod+Light+Mic → Rental; Laptop+Projector → Internal/Training |
 | **Lịch sử (historical pattern)** | Bổ sung | Combo asset đã từng được confirm là gì |
 
 ### 3.2. Thông tin cần bổ sung (dataset chưa có)
 
 1. **Operator / User ID** tại thời điểm quét (badge).
-2. **Request / Booking reference** (phiếu mượn / rental order) → map trực tiếp.
+2. **Request / Booking reference** (phiếu mượn / rental order) → **đã hiện thực dưới dạng
+   `Purpose Event`**, link theo `UPN + Date` để gán type trực tiếp (§2.3).
 3. **Zone / Location** chi tiết hơn Gate.
 4. **Asset metadata mở rộng:** giá trị, trạng thái, owner team.
 5. **Reader ID + RSSI** để lọc duplicate và phát hiện reader lỗi.
@@ -102,8 +138,10 @@ thường thuộc cùng một hoạt động.**
   Nhược: cứng nhắc, phải maintain rule khi phát sinh scenario mới.
 - **ML/Clustering** — Ưu: tự học pattern, thích nghi. Nhược: cần dữ liệu gán nhãn, khó
   giải thích, cold-start.
-- **Hybrid (chọn):** Rule **gom nhóm** + Model điểm số **gán type + confidence**. Feedback
-  loop: mỗi lần user Confirm/Edit → training data cải thiện suggestion.
+- **Hybrid (chọn):** Rule **gom nhóm** (theo UPN+Date) → **link Purpose Event** gán type
+  (nguồn nghiệp vụ, ưu tiên cao) → **Rule/Model điểm số** làm **fallback** gán type +
+  confidence khi không có event. Feedback loop: mỗi lần user Confirm/Edit → training data
+  cải thiện suggestion.
 
 ---
 
@@ -115,8 +153,9 @@ Raw Movement Logs
    ▼ [B1] Ingestion & Normalize
    ▼ [B2] Deduplication (lọc duplicate reads)
    ▼ [B3] Pairing OUT ↔ RETURN (phân biệt IN)
-   ▼ [B4] Sessionization / Clustering (time + gate + UPN)
-   ▼ [B5] Activity Type Suggestion + Confidence
+   ▼ [B4] Sessionization / Clustering (UPN + Date; time + gate tách phiên)
+   ▼ [B4.5] Link Purpose Event (UPN + Date) → gán type nếu match
+   ▼ [B5] Activity Type Suggestion + Confidence (fallback rule-based)
    ▼ [B6] Edge-case Resolution
    ▼ [B7] Persist "Draft Activity" → chờ Review
    ▼ [B8] Human Review → Confirm / Edit
@@ -130,10 +169,14 @@ Raw Movement Logs
 - **B3 — Pairing OUT ↔ RETURN:** `OUT` mở open movement; `RETURN` đóng movement gần nhất
   của chính asset đó; `IN` là nhập kho độc lập, không đóng cặp. `OUT` chưa có `RETURN` →
   open (B6); `RETURN` không có `OUT` mở → flag **orphan return**.
-- **B4 — Sessionization (EC3 & EC4):** gom OUT vào cluster nếu **gap ≤ ngưỡng** (vd 15 phút)
-  **và** cùng/liền kề gate **và** cùng UPN. Vượt gap → tách; khác gate → giảm điểm/tách.
-- **B5 — Suggest Type + Confidence:** chấm điểm mỗi cluster theo Category + Duration +
-  Gate/Zone + historical pattern; `confidence = softmax(scores)` → chọn type cao nhất.
+- **B4 — Sessionization (EC3 & EC4):** gom OUT theo **UPN + Date**; trong một UPN, tách phiên
+  khi **gap > ngưỡng** (vd 15 phút) hoặc **khác gate**. Vượt gap → tách; khác gate → giảm điểm/tách.
+- **B4.5 — Link Purpose Event:** tìm `purpose_event` có `upn == cluster.upn` **và**
+  `event_date == cluster.date`. Match → `type = event.type`, `confidence ≈ 0.98`,
+  `type_source = EVENT`, lưu `linked_event_id`. Không match → chuyển B5.
+- **B5 — Suggest Type + Confidence (fallback):** chỉ chạy khi không có event; chấm điểm mỗi
+  cluster theo Category + Duration + Gate/Zone + historical pattern;
+  `confidence = softmax(scores)` → chọn type cao nhất, `type_source = RULE`.
 - **B6 — Edge-case Resolution:** xem [mục 6](#6-edge-cases).
 - **B7 — Persist Draft Activity:** lưu cluster + type + confidence + log nguồn, `status = PENDING_REVIEW`.
 - **B8 — Human Review:** UI hiển thị Draft Activity; user **Confirm / Edit / Reject**.
@@ -177,10 +220,11 @@ erDiagram
     MOVEMENT_PAIR ||--o| ACTIVITY_ITEM : "source"
     ACTIVITY ||--o{ ACTIVITY_FEEDBACK : "produces"
     OPERATOR ||--o{ ACTIVITY : "reviewed_by"
-    REQUEST ||--o{ ACTIVITY : "linked_to"
+    PURPOSE_EVENT ||--o{ ACTIVITY : "links type"
+    UPN ||--o{ PURPOSE_EVENT : "applies_to"
 
     ASSET_CATEGORY { int id PK  string name }
-    UPN { string upn PK  string description }
+    UPN { string upn PK  string description "nhóm product / SKU" }
     ASSET {
         int id PK
         string rfid_tag UK
@@ -194,7 +238,14 @@ erDiagram
     GATE { int id PK  string name  string type "IN|OUT"  int zone_id FK }
     READER { int id PK  int gate_id FK  string status "OK|FAULTY" }
     OPERATOR { int id PK  string name  string badge_id }
-    REQUEST { int id PK  string ref_code  string type  date created_date }
+    PURPOSE_EVENT {
+        string id PK
+        string type "Rental|Training|Maintenance|Internal Usage"
+        string upn FK
+        date event_date
+        string ref
+        string note
+    }
     MOVEMENT_LOG {
         bigint id PK
         string rfid_tag
@@ -226,9 +277,10 @@ erDiagram
         int type_suggested_id FK
         int type_confirmed_id FK
         float confidence
+        string type_source "EVENT|RULE"
+        string linked_event_id FK
         string status "PENDING_REVIEW|CONFIRMED|REJECTED"
         int gate_id FK
-        int request_id FK
         int reviewed_by FK
         datetime created_at
         datetime reviewed_at
@@ -253,15 +305,18 @@ erDiagram
 
 ### 7.2. Vai trò các bảng
 
-**Master/Reference:** `asset_category`, `upn` (mã 12 số, 1 UPN ↔ nhiều asset), `asset`
-(1-1 với RFID tag), `zone`/`gate` (`gate.type` IN|OUT — 2 OUT + 1 IN), `reader` (track lỗi),
-`operator` (**cần bổ sung**), `request` (phiếu mượn), `activity_type` (5 loại).
+**Master/Reference:** `asset_category`, `upn` (**mã 12 số định danh nhóm product / SKU** —
+1 UPN ↔ nhiều asset), `asset` (1-1 với RFID tag), `zone`/`gate` (`gate.type` IN|OUT —
+2 OUT + 1 IN), `reader` (track lỗi), `operator` (**cần bổ sung**),
+`purpose_event` (**nguồn nghiệp vụ mang mục đích** — Rental/Training/…; link `activity`
+theo `upn + event_date`), `activity_type` (5 loại).
 
 **Transaction:** `movement_log` (log thô, `direction ∈ {IN,OUT,RETURN}`, cờ dedup),
 `movement_pair` (cặp OUT↔RETURN; `status`: OPEN | CLOSED | ORPHAN_RETURN).
 
-**Result/Review:** `activity` (group theo UPN+type+date), `activity_item` (asset trong
-activity, trỏ về pair nguồn), `activity_feedback` (training data cho ML).
+**Result/Review:** `activity` (group theo **UPN + Date**; `type_source ∈ {EVENT,RULE}`,
+`linked_event_id` → `purpose_event`), `activity_item` (asset trong activity, trỏ về pair
+nguồn), `activity_feedback` (training data cho ML).
 
 > **Phân biệt `IN` vs `RETURN`:** `RETURN` bắt buộc ghép với `OUT` đang mở (đóng
 > `movement_pair`); `IN` là sự kiện nhập kho độc lập, không đóng cặp.
@@ -277,6 +332,7 @@ CREATE TYPE asset_status    AS ENUM ('AVAILABLE', 'OUT', 'RESERVED', 'MAINTENANC
 CREATE TYPE pair_status     AS ENUM ('OPEN', 'CLOSED', 'ORPHAN_RETURN');
 CREATE TYPE activity_status AS ENUM ('PENDING_REVIEW', 'CONFIRMED', 'REJECTED');
 CREATE TYPE feedback_action AS ENUM ('CONFIRM', 'EDIT_TYPE', 'SPLIT', 'MERGE', 'REJECT');
+CREATE TYPE type_source     AS ENUM ('EVENT', 'RULE');
 
 -- MASTER / REFERENCE
 CREATE TABLE asset_category (
@@ -311,12 +367,16 @@ CREATE TABLE activity_type (
     id   SERIAL PRIMARY KEY,
     name VARCHAR(50) NOT NULL UNIQUE
 );
-CREATE TABLE request (
-    id           SERIAL PRIMARY KEY,
-    ref_code     VARCHAR(50) NOT NULL UNIQUE,
-    type         VARCHAR(50),
-    created_date DATE NOT NULL DEFAULT CURRENT_DATE
+-- Purpose Event: nguồn nghiệp vụ mang mục đích hoạt động (link theo upn + event_date).
+CREATE TABLE purpose_event (
+    id         VARCHAR(40) PRIMARY KEY,           -- vd EV-1001, SO-8842
+    type       VARCHAR(50) NOT NULL,              -- Rental|Training|Maintenance|Internal Usage
+    upn        CHAR(12) NOT NULL REFERENCES upn(upn),
+    event_date DATE NOT NULL,
+    ref        VARCHAR(50),                        -- số tham chiếu nghiệp vụ
+    note       VARCHAR(255)
 );
+CREATE INDEX idx_pevent_upn_date ON purpose_event (upn, event_date);
 CREATE TABLE asset (
     id          SERIAL PRIMARY KEY,
     rfid_tag    VARCHAR(50) NOT NULL UNIQUE,
@@ -372,9 +432,10 @@ CREATE TABLE activity (
     type_suggested_id INT REFERENCES activity_type(id),
     type_confirmed_id INT REFERENCES activity_type(id),
     confidence        REAL,
+    type_source       type_source NOT NULL DEFAULT 'RULE',   -- EVENT (từ purpose_event) | RULE
+    linked_event_id   VARCHAR(40) REFERENCES purpose_event(id),
     status            activity_status NOT NULL DEFAULT 'PENDING_REVIEW',
     gate_id           INT REFERENCES gate(id),
-    request_id        INT REFERENCES request(id),
     reviewed_by       INT REFERENCES operator(id),
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     reviewed_at       TIMESTAMPTZ
@@ -430,8 +491,11 @@ flowchart TD
     D2 --> E
     D4 --> E
     D5 --> E
-    D6 --> E[B4: Sessionization<br/>time-gap + gate + UPN]
-    E --> F[B5: Suggest Type + Confidence]
+    D6 --> E[B4: Sessionization<br/>UPN + Date; time-gap + gate tách phiên]
+    E --> LP{B4.5: Có Purpose Event<br/>khớp UPN + Date?}
+    LP -- Yes --> LE[type = event.type<br/>source=EVENT, conf≈0.98]
+    LP -- No --> F[B5: Suggest Type<br/>rule-based, source=RULE]
+    LE --> G[B6: Edge-case resolution]
     F --> G[B6: Edge-case resolution]
     G --> H[(B7: Draft Activity<br/>PENDING_REVIEW)]
     H --> I{{B8: User Review}}
@@ -475,12 +539,18 @@ function sessionize(out_events, GAP = 15min):
         else: push(current); current = new Cluster([e])
     return clusters
 
-function suggest_type(cluster):
+function classify(cluster, purpose_events):          // B4.5 + B5
+    ev = find(purpose_events, e => e.upn == cluster.upn AND e.date == cluster.date)
+    if ev:                                            // link nghiệp vụ -> ưu tiên cao
+        return { type: ev.type, confidence: 0.98,
+                 type_source: EVENT, linked_event_id: ev.id }
+    return suggest_type(cluster)                       // fallback rule-based
+
+function suggest_type(cluster):                        // B5 fallback (source=RULE)
     for type in ACTIVITY_TYPES:
         s = category_match + duration_signal + gate_signal + historical_prior
-        if cluster.request?.type == type: s += REQUEST_BONUS
         scores[type] = s
-    return argmax(softmax(scores))            // (type, confidence)
+    return argmax(softmax(scores)) with type_source = RULE   // (type, confidence)
 ```
 
 ### 8.3. Sequence — Review & Confirm
@@ -511,8 +581,8 @@ stateDiagram-v2
     OUT --> AVAILABLE: RETURN (trả về)
     AVAILABLE --> MAINTENANCE
     MAINTENANCE --> AVAILABLE
-    AVAILABLE --> RESERVED: có request
-    RESERVED --> OUT: xuất theo request
+    AVAILABLE --> RESERVED: có purpose event
+    RESERVED --> OUT: xuất theo purpose event
 ```
 
 ---
@@ -522,13 +592,17 @@ stateDiagram-v2
 | Method | Endpoint | Mục đích |
 |---|---|---|
 | `POST` | `/api/movements/ingest` | Nhận batch log từ reader |
-| `POST` | `/api/grouping/run` | Chạy pipeline B2–B7 |
+| `GET`  | `/api/purpose-events?date=` | Danh sách Purpose Event (nguồn gán type) |
+| `POST` | `/api/grouping/run` | Chạy pipeline B2–B7 (nạp purpose events để link) |
 | `GET`  | `/api/activities?date=&status=` | Danh sách Draft Activity |
 | `GET`  | `/api/activities/:id` | Chi tiết activity + log nguồn |
 | `POST` | `/api/activities/:id/confirm` | Confirm (kèm type nếu chỉnh) |
 | `PATCH`| `/api/activities/:id` | Edit: đổi type, thêm/bớt asset, split/merge |
 | `POST` | `/api/activities/:id/reject` | Reject |
 | `GET`  | `/api/movements/outstanding` | Asset chưa trả (missing return) |
+| `GET`  | `/api/inventory` | Tồn kho on-hand theo UPN (IN+RETURN−OUT) |
+| `GET`  | `/api/assets` | Danh sách thiết bị + trạng thái + di chuyển gần nhất |
+| `GET`  | `/api/assets/:ref` | Chi tiết 1 thiết bị + lịch sử di chuyển |
 | `GET`  | `/api/summary` | Counts (pending/confirmed/outstanding) |
 
 ---
@@ -539,18 +613,20 @@ stateDiagram-v2
 ┌───────────────────────────────────────────────┐
 │  Activities to Review        [Date: 21/07] ▼   │
 ├───────────────────────────────────────────────┤
-│  ▸ Activity #1   Rental        96%   [Confirm] │
+│  ▸ Activity #1   Rental   98% 🔗 SO-8842 [Conf] │
 │      Camera Sony FX3, Tripod, LED, Mic         │
 │      OUT 08:00 Gate A → RETURN 13:10 Gate A     │
 │      [Edit type] [Split] [Reject]              │
-│  ▸ Activity #2   Internal Usage 89%  [Confirm] │
+│  ▸ Activity #2   Internal Usage 98% 🔗 IU-3310 │
 │      Laptop Dell XPS, Projector Epson          │
-│  ▸ Activity #3   Training       92%  [Confirm] │
+│  ▸ Activity #3   Training  82% ⚙ rule   [Conf] │
 │  ⚠ Outstanding: Monitor Dell 27 (OUT, no return)│
 └───────────────────────────────────────────────┘
 ```
 
 - Card gấp/mở; badge confidence màu (xanh ≥90%, vàng ≥75%, đỏ <75%).
+- **Badge nguồn type:** `🔗 {ref}` khi type đến từ Purpose Event (source=EVENT); `⚙ rule`
+  khi rule-based (source=RULE) → nhắc user verify kỹ hơn.
 - Bulk action: "Confirm all > 90%".
 - Panel **Outstanding** cảnh báo asset OUT chưa trả.
 
@@ -596,27 +672,40 @@ pipeline giữ nguyên; chỉ đổi *nơi chạy* (batch → stream) và *nơi 
 
 ## 12. MVP đã xây dựng
 
-Monorepo demo trên Web (React + NodeJS), chạy toàn bộ pipeline B1–B9 trên **in-memory store
-seeded từ `Dataset.md`** (không cần DB; DDL ở mục 7.3 là target production).
+Monorepo demo trên Web (React + NodeJS) chạy toàn bộ pipeline qua **Kafka + PostgreSQL**
+(Docker). DDL mục 7.3 là target production; MVP dùng schema rút gọn idempotent
+(`backend/src/db/schema.sql`).
+
+**Luồng dữ liệu:** readers → `POST /api/movements/ingest` (hoặc demo simulate/generate) →
+**Kafka topic `movement-logs`** → `kafka/consumer.js` → bảng `movement_log` (idempotent theo
+`ingest_key = tag|gate|dir|ts`). `POST /api/grouping/run` đọc log + **purpose_event** từ
+Postgres → `runPipeline(logs, events)` → lưu `activity`/`activity_item`. UI đọc REST.
 
 **Layout:**
 - `backend/` — NodeJS + Express (ESM). `src/pipeline/` = `dedup → pairing → sessionize →
-  suggestType`, orchestrate bởi `index.js#runPipeline`. `src/store.js` in-memory, `src/server.js` REST API.
-- `frontend/` — React + Vite. Màn Review board: stats, activity cards (dropdown type +
-  badge confidence + Confirm/Reject), panel Outstanding.
+  linkPurpose → suggestType`, orchestrate bởi `index.js#runPipeline`. `src/kafka/`
+  (producer/consumer), `src/repo.js` (Postgres data-access), `src/db/` (schema+seed+migrate),
+  `src/server.js` REST API. Docker: Postgres 16 + Kafka (KRaft) + kafka-ui.
+- `frontend/` — React + Vite. Review board song ngữ VI/EN: stats, activity cards (dropdown
+  type + badge confidence + **badge nguồn 🔗 event / ⚙ rule** + Confirm/Reject/Split/Merge),
+  panel Outstanding, nút Simulate / Run grouping / Generate demo.
 
 **Chạy:**
 ```bash
-cd backend  && npm install && npm start     # http://localhost:4000
-cd frontend && npm install && npm run dev    # http://localhost:5173 (proxy /api -> :4000)
+docker compose up -d                          # Postgres + Kafka + kafka-ui
+cd backend  && npm install && npm start        # :4000 (prestart tự db:up + migrate; chạy consumer)
+cd frontend && npm install && npm run dev       # :5173 (proxy /api -> :4000)
 ```
-**Test:** `cd backend && npm test` — phủ EC1 (duplicate reads), grouping, suggest type, EC2 (missing return).
+**Test:** `cd backend && npm test` — 11 scenario (S1–S9) phủ EC1–EC5 + orphan return +
+group-by-UPN + type suggestion + mixed box (pipeline thuần, không cần infra).
 
-**Kết quả demo** (chạy trên dataset mẫu): 4 activities —
-UPN-A/Gate A (Camera kit → **Rental**), UPN-B/Gate A (Laptop+Projector → **Internal Usage**),
-UPN-C/Gate B (Camera+Speaker+HDMI → suggest), UPN-B (Monitor 10:30 **tách nhóm** do time-gap,
-flag **Outstanding**). Duplicate TAG0001 được lọc tự động.
+**Kết quả demo** (dataset mẫu, 2026-07-21): 3 nhóm link **Purpose Event** (UPN-A → Rental
+🔗 SO-8842; UPN-B → Internal Usage 🔗 IU-3310; UPN-C → Training 🔗 TR-2211, conf ≈98%),
+Monitor 10:30 **tách nhóm** do time-gap + flag **Outstanding**, duplicate TAG0001 được lọc.
+Nút **Generate demo** sinh thêm nhóm ngẫu nhiên gồm cả link-event lẫn rule-based fallback.
 
 ---
 
-*Tài liệu hoàn chỉnh — thay thế vai trò tổng hợp của các file Docs riêng lẻ.*
+*Tài liệu hoàn chỉnh — thay thế vai trò tổng hợp của các file Docs riêng lẻ.
+Chi tiết mô hình Purpose Event & UPN: [`PurposeEvents_Design.md`](./PurposeEvents_Design.md);
+phân tích mâu thuẫn nguồn: [`Inconsistencies.md`](./Inconsistencies.md).*
