@@ -39,6 +39,56 @@ Thuật toán chi tiết: [03 §Phát hiện ngoại lệ](03-Grouping-Engine.md
 đưa lên UI cho người xử lý. Tự động "sửa" một lần đọc sai chính là cách làm hỏng
 sổ sách kho một cách âm thầm.
 
+### 3.1 `ORPHAN_RETURN` — "trả không cặp"
+
+Đây là ca dễ bị hiểu nhầm nhất, nên giải thích kỹ.
+
+Máy trạng thái ghép cặp hoạt động như sau: `OUT` **mở** một cặp cho thẻ, `RETURN`
+**đóng** cặp đang mở của thẻ đó. Khi gặp `RETURN` mà thẻ này chưa từng có `OUT`
+(`open.get(tag)` rỗng), không có gì để đóng:
+
+```js
+case 'RETURN': {
+  const pair = open.get(log.rfidTag);
+  if (pair) { /* đóng cặp bình thường, tính durationMin */ }
+  else {
+    pairs.push({ ..., outTs: null, outGate: null,
+                 returnTs: log.ts, status: 'ORPHAN_RETURN' });
+  }
+}
+```
+
+*Orphan* = mồ côi: lần `RETURN` này không có `OUT` cha để thuộc về.
+
+**Về mặt vật lý:** hàng quay về từ hư không. Có thiết bị đi vào kho qua cổng mà hệ
+thống chưa từng ghi nhận nó rời kho — tồn kho bị `+1` cho một món mà sổ sách vẫn
+đang coi là nằm trong kho.
+
+**Ba nguyên nhân thực tế:**
+
+| Nguyên nhân | Chuyện gì đã xảy ra |
+|---|---|
+| Đầu đọc bỏ sót lúc xuất | Thiết bị có ra thật, nhưng cổng không bắt được log `OUT`. Lúc trả thì bắt được → mất vế đầu |
+| Chạy grouping trên khoảng thời gian bị cắt | `OUT` xảy ra hôm qua, nhưng đang lọc log theo hôm nay → vế `OUT` nằm ngoài tập dữ liệu |
+| Suy sai hướng ở cổng hai chiều | Một lần đi qua bị gán nhầm `RETURN` thay vì `OUT` |
+
+**Hệ quả trong pipeline:** pair `ORPHAN_RETURN` có `outTs = null`, mà `sessionize()`
+chỉ nhận pair **có `outTs`** — nên nó **không lọt vào cụm hoạt động nào**. Nó chỉ đi
+ra ngoài dưới dạng ngoại lệ:
+
+```js
+{ type: 'ORPHAN_RETURN', rfidTag, assetName, gate, ts,
+  detail: 'RETURN nhưng không có OUT trước đó' }
+```
+
+Engine **không bịa ra một log `OUT`** để chữa cháy — làm vậy là âm thầm ghi vào sổ
+kho một sự kiện chưa bao giờ xảy ra.
+
+`ORPHAN_RETURN` và `DOUBLE_OUT` là **cặp đối xứng** của nhau: một bên thừa `RETURN`,
+một bên thừa `OUT`. Cả hai đều là triệu chứng của cùng một bệnh — **chuỗi trạng thái
+của thẻ bị đứt gãy** — nên thường xuất hiện cùng nhau khi một đầu đọc hoạt động chập
+chờn.
+
 ## 4. Ngoại lệ phải hành động được, không chỉ để xem
 
 Ba hành động, ánh xạ đúng ba cách sự việc thực sự được giải quyết:

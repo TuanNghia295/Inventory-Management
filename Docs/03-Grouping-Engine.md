@@ -128,7 +128,10 @@ Thẻ xuất hiện trong log `OUT`/`RETURN` nhưng không có trong danh mục 
 Khử trùng bằng `Set` → mỗi thẻ lạ chỉ báo một lần.
 
 ### 2. `ORPHAN_RETURN` — lọc từ pairs
-Mọi pair có `status === 'ORPHAN_RETURN'`.
+Mọi pair có `status === 'ORPHAN_RETURN'`, tức `RETURN` mà thẻ chưa từng có `OUT`
+mở cặp trước đó. Vì `outTs = null` nên pair này **không lọt vào cụm nào** ở B4 —
+nó chỉ đi ra dưới dạng ngoại lệ. Nguyên nhân thực tế và cách xử lý:
+[07 §3.1](07-Exception-Handling.md#31-orphan_return--trả-không-cặp).
 
 ### 3. `DOUBLE_OUT` — duyệt theo trục thời gian (đếm số lần mở)
 
