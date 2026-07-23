@@ -1,6 +1,6 @@
-// Sample Movement Logs (from Docs/Dataset.md), enriched for the MVP demo.
+// Sample Movement Logs (from Docs/reference/Dataset.md), enriched for the MVP demo.
 //
-// Notes on semantics (see Docs/Solution.md 1.1):
+// Notes on semantics (see Docs/01-Overview.md §3):
 //   OUT    - asset taken out
 //   RETURN - asset comes back to close a prior OUT (borrow -> return)
 //   IN     - independent stock-in (NOT closing an OUT)

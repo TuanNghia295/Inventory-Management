@@ -1,6 +1,6 @@
 // Purpose Events - business events (from a separate system) that carry the
 // activity PURPOSE. Linked to movement clusters by (upn + date). See
-// Docs/PurposeEvents_Design.md. Activity type comes from here, not from direction.
+// Docs/03-Grouping-Engine.md (B4.5). Activity type comes from here, not from direction.
 
 export const PURPOSE_EVENTS = [
   { id: 'EV-1001', type: 'Rental',         upn: '100000000001', date: '2026-07-21', ref: 'SO-8842', note: 'Thuê camera kit — Studio X' },

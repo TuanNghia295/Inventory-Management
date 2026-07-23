@@ -1,5 +1,5 @@
 -- RFID Movement Auto Grouping - schema (idempotent for the MVP/Docker setup).
--- Production target uses ENUM + daily partitioning (see Docs/Complete_Solution.md §7.3).
+-- Production target uses ENUM + daily partitioning (see Docs/04-Data-Model.md §7).
 -- Here we keep it simple & re-runnable so `npm run migrate` is safe.
 
 CREATE TABLE IF NOT EXISTS asset_category (
@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS activity (
 CREATE INDEX IF NOT EXISTS idx_activity_date_status ON activity(activity_date, status);
 
 -- Purpose Events: business events (from a separate system) carrying activity
--- PURPOSE. Linked to activities by (upn + date). See Docs/PurposeEvents_Design.md.
+-- PURPOSE. Linked to activities by (upn + date). See Docs/03-Grouping-Engine.md (B4.5).
 CREATE TABLE IF NOT EXISTS purpose_event (
   id         VARCHAR(40) PRIMARY KEY,
   type       VARCHAR(50) NOT NULL,

@@ -141,7 +141,7 @@ test('S8: camera kit -> Rental, IT gear -> Internal Usage', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Scenario 9 - Mixed box: many assets, mixed states (from Describle.md)
+// Scenario 9 - Mixed box: many assets, mixed states (see Docs/07-Exception-Handling.md)
 // duplicate + OUT + RETURN + orphan + missing, all in one batch, must not crash
 // and must classify each correctly.
 // ---------------------------------------------------------------------------

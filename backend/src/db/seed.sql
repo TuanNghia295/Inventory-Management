@@ -1,4 +1,4 @@
--- Seed reference data (from Docs/Dataset.md). Idempotent.
+-- Seed reference data (from Docs/reference/Dataset.md). Idempotent.
 
 INSERT INTO activity_type (name) VALUES
   ('Rental'), ('Training'), ('Maintenance'), ('Internal Usage'), ('Other')

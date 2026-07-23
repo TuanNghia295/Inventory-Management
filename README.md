@@ -2,7 +2,7 @@
 
 Auto-groups RFID movement logs into **Activities**, suggests an activity type with a
 confidence score, and lets an operator **Review → Confirm → Edit**. Design docs in
-[`Docs/`](./Docs) (`Complete_Solution.md` is the merged spec).
+[`Docs/`](./Docs) — start at [`Docs/README.md`](./Docs/README.md); the core algorithm write-up is [`Docs/03-Grouping-Engine.md`](./Docs/03-Grouping-Engine.md).
 
 ## Architecture
 
@@ -71,7 +71,7 @@ cd backend && npm test
 | S6 | Orphan RETURN | RETURN with no OUT flagged, no crash |
 | S7 | Group by UPN | same gate/time, different UPN → separate |
 | S8 | Type suggestion | camera kit → Rental; IT → Internal Usage |
-| S9 | Mixed box (Describle) | duplicate+OUT+RETURN+orphan+missing all bucketed |
+| S9 | Mixed box | duplicate+OUT+RETURN+orphan+missing all bucketed |
 
 ## API
 
@@ -91,4 +91,4 @@ cd backend && npm test
   `localhost:9092`). Ingest is **idempotent** (`ingest_key = tag|gate|dir|ts`) so replays
   don't duplicate rows.
 - Production hardening (daily partitioning, stream processing, ML suggester) is described
-  in `Docs/Complete_Solution.md` §11.
+  in `Docs/06-Performance-Caching.md` §4.

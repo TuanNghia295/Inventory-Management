@@ -1,4 +1,4 @@
-// Asset master data (from Docs/Dataset.md)
+// Asset master data (from Docs/reference/Dataset.md)
 export const ASSETS = [
   { assetId: 'A001', rfidTag: 'TAG0001', name: 'Camera Sony FX3', category: 'Camera' },
   { assetId: 'A002', rfidTag: 'TAG0002', name: 'Camera Sony A7IV', category: 'Camera' },
