@@ -2,6 +2,14 @@
 
 import { query } from './db/pool.js';
 import { suggestType } from './pipeline/suggestType.js';
+import { toDateOnly, toIso, withIsoFields } from './utils/time.js';
+
+// Feedback rows are written by every review action (confirm / reject / split / merge).
+const logFeedback = (activityId, action, oldType = null, newType = null) =>
+  query(
+    `INSERT INTO activity_feedback (activity_id, old_type, new_type, action) VALUES ($1,$2,$3,$4)`,
+    [activityId, oldType, newType, action]
+  );
 
 // Re-run the rule-based type suggestion from persisted activity_items.
 function clusterFromItems(items) {
@@ -86,7 +94,7 @@ export async function getLogsByDate(date) {
      ORDER BY ts`,
     [date ?? null]
   );
-  return rows.map((r) => ({ ...r, ts: new Date(r.ts).toISOString() }));
+  return withIsoFields(rows, 'ts');
 }
 
 // --- Persist grouping result (activities + items) ---
@@ -147,7 +155,7 @@ export async function getExceptions() {
      FROM movement_exception WHERE resolved = false
      ORDER BY ts DESC NULLS LAST, id DESC`
   );
-  return rows.map((r) => ({ ...r, ts: r.ts ? new Date(r.ts).toISOString() : null }));
+  return withIsoFields(rows, 'ts');
 }
 
 export async function resolveException(sig, action = 'ACK') {
@@ -244,7 +252,7 @@ async function hydrate(a) {
   );
   return {
     id: a.id,
-    activityDate: a.activity_date instanceof Date ? a.activity_date.toISOString().slice(0, 10) : a.activity_date,
+    activityDate: toDateOnly(a.activity_date),
     upn: a.upn,
     gate: a.gate,
     typeSuggested: a.type_suggested,
@@ -268,10 +276,7 @@ export async function confirmActivity(id, type) {
     `UPDATE activity SET type_confirmed=$2, status='CONFIRMED', reviewed_at=now() WHERE id=$1`,
     [id, finalType]
   );
-  await query(
-    `INSERT INTO activity_feedback (activity_id, old_type, new_type, action) VALUES ($1,$2,$3,$4)`,
-    [id, a.typeSuggested, finalType, action]
-  );
+  await logFeedback(id, action, a.typeSuggested, finalType);
   return getActivity(id);
 }
 
@@ -279,10 +284,7 @@ export async function rejectActivity(id) {
   const a = await getActivity(id);
   if (!a) return null;
   await query(`UPDATE activity SET status='REJECTED', reviewed_at=now() WHERE id=$1`, [id]);
-  await query(
-    `INSERT INTO activity_feedback (activity_id, old_type, action) VALUES ($1,$2,'REJECT')`,
-    [id, a.typeSuggested]
-  );
+  await logFeedback(id, 'REJECT', a.typeSuggested);
   return getActivity(id);
 }
 
@@ -308,10 +310,8 @@ export async function splitActivity(id, assetIds) {
   );
   await rescoreActivity(id);
   await rescoreActivity(newId);
-  await query(
-    `INSERT INTO activity_feedback (activity_id, action) VALUES ($1,'SPLIT'),($2,'SPLIT')`,
-    [id, newId]
-  );
+  await logFeedback(id, 'SPLIT');
+  await logFeedback(newId, 'SPLIT');
   return { source: await getActivity(id), created: await getActivity(newId) };
 }
 
@@ -324,7 +324,7 @@ export async function mergeActivities(activityIds) {
   if (!t) return { error: 'target not found' };
   for (const other of rest) {
     await query(`UPDATE activity_item SET activity_id=$1 WHERE activity_id=$2`, [target, other]);
-    await query(`INSERT INTO activity_feedback (activity_id, action) VALUES ($1,'MERGE')`, [other]);
+    await logFeedback(other, 'MERGE');
     await query(`DELETE FROM activity WHERE id=$1`, [other]);
   }
   await rescoreActivity(target);
@@ -347,7 +347,7 @@ export async function getOutstanding(date) {
      ORDER BY o.ts`,
     [date ?? null]
   );
-  return rows.map((r) => ({ ...r, outTs: new Date(r.outTs).toISOString() }));
+  return withIsoFields(rows, 'outTs');
 }
 
 // On-hand inventory per UPN. Semantics: IN/RETURN = +1 (in warehouse), OUT = -1.
@@ -424,7 +424,7 @@ export async function getAssets({ q, status, page = 1, pageSize = 10 } = {}) {
       status: r.status,
       lastDirection: r.last_dir,
       lastGate: r.last_gate,
-      lastTs: r.last_ts ? new Date(r.last_ts).toISOString() : null,
+      lastTs: toIso(r.last_ts),
     })),
     total,
     page: p,
@@ -448,7 +448,7 @@ export async function getAssetDetail(ref) {
   const movements = moves.map((m) => ({
     direction: m.direction,
     gate: m.gate,
-    ts: new Date(m.ts).toISOString(),
+    ts: toIso(m.ts),
     delta: m.direction === 'OUT' ? -1 : 1, // IN/RETURN = +1, OUT = -1
   }));
 
@@ -466,7 +466,7 @@ export async function getAssetDetail(ref) {
   const currentActivity = av
     ? {
         id: av.id,
-        date: av.activity_date instanceof Date ? av.activity_date.toISOString().slice(0, 10) : av.activity_date,
+        date: toDateOnly(av.activity_date),
         type: av.type_confirmed || av.type_suggested,
         confirmed: !!av.type_confirmed,
         status: av.status,

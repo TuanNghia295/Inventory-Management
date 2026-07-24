@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { api, ACTIVITY_TYPES } from './api.js';
 import { makeT } from './i18n.js';
+import { fmtTime, toggleInSet } from './utils.js';
+import RegisterTagForm from './components/RegisterTagForm.jsx';
+import StatusBadge from './components/StatusBadge.jsx';
 
 export default function App() {
   const [lang, setLang] = useState(() => localStorage.getItem('lang') || 'vi');
@@ -81,11 +84,7 @@ export default function App() {
     load();
   }
   function toggleMerge(id) {
-    setMergeSel((prev) => {
-      const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
-      return next;
-    });
+    setMergeSel(toggleInSet(id));
   }
   async function onMerge() {
     const ids = [...mergeSel];
@@ -112,39 +111,43 @@ export default function App() {
     }
   }
 
-  async function onSimulate() {
+  // Run a long action behind the busy flag with a pending -> done message.
+  async function runBusy(pendingKey, action) {
     setBusy(true);
-    setMessage(t('msgPublishing'));
-    const { published } = await api.simulate();
-    await waitForLogs(summary?.rawLogs ?? 0);
-    await load();
-    setMessage('✓ ' + t('msgIngested', { n: published }));
-    setBusy(false);
+    setMessage(t(pendingKey));
+    try {
+      const done = await action();
+      if (done) setMessage('✓ ' + done);
+    } finally {
+      setBusy(false);
+    }
   }
 
-  async function onGenerate() {
-    setBusy(true);
-    setMessage(t('msgGenerating'));
-    const { published } = await api.generate(3);
-    await waitForLogs(summary?.rawLogs ?? 0);
-    await api.regroup();
-    await load();
-    setMessage('✓ ' + t('msgIngested', { n: published }));
-    setBusy(false);
-  }
-
-  async function onAnomaly() {
-    setBusy(true);
-    setMessage(t('msgAnomaly'));
+  // Publish logs, wait for the consumer to persist them, then reload (+regroup).
+  async function ingest(publish, { regroup = false } = {}) {
     const before = summary?.rawLogs ?? 0;
-    const { published } = await api.anomaly();
+    const { published } = await publish();
     await waitForLogs(before);
-    await api.regroup();
+    if (regroup) await api.regroup();
     await load();
-    setShowExc(true); // surface the exceptions modal right away
-    setMessage('✓ ' + t('msgAnomalyDone', { n: published }));
-    setBusy(false);
+    return published;
   }
+
+  const onSimulate = () =>
+    runBusy('msgPublishing', async () => t('msgIngested', { n: await ingest(api.simulate) }));
+
+  const onGenerate = () =>
+    runBusy('msgGenerating', async () => {
+      const n = await ingest(() => api.generate(3), { regroup: true });
+      return t('msgIngested', { n });
+    });
+
+  const onAnomaly = () =>
+    runBusy('msgAnomaly', async () => {
+      const n = await ingest(api.anomaly, { regroup: true });
+      setShowExc(true); // surface the exceptions modal right away
+      return t('msgAnomalyDone', { n });
+    });
 
   async function onResolveException(sig) {
     await api.resolveException(sig, 'ACK');
@@ -161,14 +164,12 @@ export default function App() {
     await load();
   }
 
-  async function onGroup() {
-    setBusy(true);
-    setMessage(t('msgGrouping'));
-    const res = await api.regroup();
-    await load();
-    setMessage('✓ ' + t('msgGrouped', { d: res.stats?.duplicatesRemoved ?? 0, n: res.activities }));
-    setBusy(false);
-  }
+  const onGroup = () =>
+    runBusy('msgGrouping', async () => {
+      const res = await api.regroup();
+      await load();
+      return t('msgGrouped', { d: res.stats?.duplicatesRemoved ?? 0, n: res.activities });
+    });
 
   const raw = summary?.rawLogs ?? 0;
 
@@ -338,12 +339,10 @@ export default function App() {
                         <td>{d.category}</td>
                         <td className="inv-upn">{d.upn}</td>
                         <td>
-                          <span className={`dev-badge ${d.status === 'OUT' ? 'out' : 'in'}`}>
-                            {d.status === 'OUT' ? t('devOut') : t('devIn')}
-                          </span>
+                          <StatusBadge status={d.status} t={t} />
                         </td>
                         <td className="dev-last">
-                          {d.lastDirection ? `${d.lastDirection} · ${fmt(d.lastTs)}` : '—'}
+                          {d.lastDirection ? `${d.lastDirection} · ${fmtTime(d.lastTs)}` : '—'}
                         </td>
                       </tr>
                     ))}
@@ -394,7 +393,7 @@ export default function App() {
           <ul className="outstanding">
             {outstanding.map((o, i) => (
               <li key={i}>
-                <b>{o.assetName}</b> — {t('outAt')} {fmt(o.outTs)} · <span className="gate-chip"> {o.gate}</span> · {o.upn}
+                <b>{o.assetName}</b> — {t('outAt')} {fmtTime(o.outTs)} · <span className="gate-chip"> {o.gate}</span> · {o.upn}
               </li>
             ))}
           </ul>
@@ -445,9 +444,7 @@ function AssetModal({ detail, t, onClose }) {
             <div className="modal-head">
               <div>
                 <h3>{d.name}</h3>
-                <span className={`dev-badge ${d.status === 'OUT' ? 'out' : 'in'}`}>
-                  {d.status === 'OUT' ? t('devOut') : t('devIn')}
-                </span>
+                <StatusBadge status={d.status} t={t} />
               </div>
               <button className="btn ghost" onClick={onClose}>✕</button>
             </div>
@@ -495,13 +492,10 @@ function AssetModal({ detail, t, onClose }) {
 
 function ExceptionItem({ e, t, onResolve, onRegister }) {
   const [reg, setReg] = useState(false);
-  const [name, setName] = useState('');
-  const [category, setCategory] = useState('IT');
-  const [upn, setUpn] = useState(e.upn || '');
   const isUnknown = e.type === 'UNKNOWN_TAG';
 
-  function submitRegister() {
-    onRegister({ rfidTag: e.rfidTag, name: name || e.rfidTag, category, upn: upn || null, sig: e.sig });
+  function submitRegister(payload) {
+    onRegister({ ...payload, sig: e.sig });
     setReg(false);
   }
 
@@ -510,17 +504,15 @@ function ExceptionItem({ e, t, onResolve, onRegister }) {
       <span className="exc-type">{t('exc_' + e.type)}</span>
       <span className="exc-body">
         <b>{e.assetName}</b>{e.assetRef ? ` (${e.assetRef})` : ''} · {e.detail}
-        <span className="exc-meta"> {e.gate} · {fmt(e.ts)}{e.upn ? ` · ${e.upn}` : ''}</span>
+        <span className="exc-meta"> {e.gate} · {fmtTime(e.ts)}{e.upn ? ` · ${e.upn}` : ''}</span>
         {reg && (
-          <span className="exc-form">
-            <input placeholder={t('regName')} value={name} onChange={(ev) => setName(ev.target.value)} />
-            <select value={category} onChange={(ev) => setCategory(ev.target.value)}>
-              {['Camera', 'Lighting', 'Audio', 'Accessory', 'IT'].map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
-            <input placeholder="UPN" value={upn} onChange={(ev) => setUpn(ev.target.value)} />
-            <button className="btn primary" onClick={submitRegister}>{t('regSave')}</button>
-            <button className="btn ghost" onClick={() => setReg(false)}>{t('cancel')}</button>
-          </span>
+          <RegisterTagForm
+            rfidTag={e.rfidTag}
+            t={t}
+            defaultUpn={e.upn || ''}
+            onSubmit={submitRegister}
+            onCancel={() => setReg(false)}
+          />
         )}
       </span>
       <span className="exc-actions">
@@ -546,11 +538,7 @@ function ActivityCard({ a, t, onConfirm, onReject, onSplit, mergeChecked, onTogg
   const hasUnknown = unknownCount > 0;
 
   function togglePick(assetId) {
-    setPicked((prev) => {
-      const next = new Set(prev);
-      next.has(assetId) ? next.delete(assetId) : next.add(assetId);
-      return next;
-    });
+    setPicked(toggleInSet(assetId));
   }
   function doSplit() {
     onSplit(a.id, [...picked]);
@@ -653,23 +641,14 @@ function ActivityCard({ a, t, onConfirm, onReject, onSplit, mergeChecked, onTogg
 
 function UnknownActions({ it, t, onRegister, onSkip }) {
   const [reg, setReg] = useState(false);
-  const [name, setName] = useState('');
-  const [category, setCategory] = useState('IT');
-  const [upn, setUpn] = useState('');
-  function submit() {
-    onRegister({ rfidTag: it.assetName, name: name || it.assetName, category, upn: upn || null });
-  }
   if (reg) {
     return (
-      <span className="exc-form">
-        <input placeholder={t('regName')} value={name} onChange={(e) => setName(e.target.value)} />
-        <select value={category} onChange={(e) => setCategory(e.target.value)}>
-          {['Camera', 'Lighting', 'Audio', 'Accessory', 'IT'].map((c) => <option key={c} value={c}>{c}</option>)}
-        </select>
-        <input placeholder="UPN" value={upn} onChange={(e) => setUpn(e.target.value)} />
-        <button className="btn primary" onClick={submit}>{t('regSave')}</button>
-        <button className="btn ghost" onClick={() => setReg(false)}>{t('cancel')}</button>
-      </span>
+      <RegisterTagForm
+        rfidTag={it.assetName}
+        t={t}
+        onSubmit={onRegister}
+        onCancel={() => setReg(false)}
+      />
     );
   }
   return (
@@ -704,8 +683,4 @@ function Stat({ label, value, accent }) {
       <div className="stat-lbl">{label}</div>
     </div>
   );
-}
-
-function fmt(ts) {
-  return ts ? new Date(ts).toLocaleTimeString() : '—';
 }
