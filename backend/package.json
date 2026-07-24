@@ -14,7 +14,8 @@
     "dev": "node --watch src/server.js",
     "consumer": "node src/kafka/consumer.js",
     "seed:produce": "node src/kafka/seedProducer.js",
-    "test": "node --test"
+    "test": "node --test --experimental-test-module-mocks",
+    "test:coverage": "node --test --experimental-test-module-mocks --experimental-test-coverage"
   },
   "dependencies": {
     "cors": "^2.8.5",
