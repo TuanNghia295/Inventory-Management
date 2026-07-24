@@ -3,6 +3,8 @@
 import express from 'express';
 import cors from 'cors';
 import { config } from './config.js';
+import { NotFoundError, ValidationError } from './errors.js';
+import { parseCount, parseDateParam } from './validate.js';
 import { runPipeline } from './pipeline/index.js';
 import { SAMPLE_LOGS } from './data/sampleLogs.js';
 import { generateLogs } from './data/generate.js';
@@ -37,17 +39,19 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
-  console.error(e);
-  res.status(500).json({ error: e.message });
-});
+// Forward every failure (sync throws included) to the error middleware below,
+// so nothing is answered twice or lost as an unhandled rejection.
+const wrap = (fn) => (req, res, next) => {
+  Promise.resolve()
+    .then(() => fn(req, res))
+    .catch(next);
+};
 
 app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
 // Ingest movement logs from readers -> Kafka topic.
 app.post('/api/movements/ingest', wrap(async (req, res) => {
   const logs = Array.isArray(req.body) ? req.body : req.body?.logs;
-  if (!Array.isArray(logs)) return res.status(400).json({ error: 'expected array of logs' });
   const n = await publishLogs(logs);
   res.json({ published: n });
 }));
@@ -61,7 +65,7 @@ app.post('/api/demo/simulate', wrap(async (_req, res) => {
 // Demo: generate N randomized activity scenarios (fresh logs + linked purpose
 // events) and publish logs to Kafka; persist the purpose events to Postgres.
 app.post('/api/demo/generate', wrap(async (req, res) => {
-  const count = Number(req.query.count || req.body?.count || 3);
+  const count = parseCount(req.query.count ?? req.body?.count, 3);
   const { logs, events } = generateLogs(count);
   for (const ev of events) await insertPurposeEvent(ev);
   const published = await publishLogs(logs);
@@ -76,7 +80,7 @@ app.post('/api/demo/anomaly', wrap(async (_req, res) => {
 
 // List business purpose events + quantity reconciliation (expected vs scanned).
 app.get('/api/purpose-events', wrap(async (req, res) => {
-  res.json(await getPurposeEvents(req.query.date));
+  res.json(await getPurposeEvents(parseDateParam(req.query.date)));
 }));
 
 // Movement exceptions surfaced during grouping (double-out, orphan, unknown tag).
@@ -87,25 +91,23 @@ app.get('/api/exceptions', wrap(async (_req, res) => {
 // Mark an exception resolved (acknowledge / ignore).
 app.post('/api/exceptions/resolve', wrap(async (req, res) => {
   const { sig, action } = req.body || {};
-  if (!sig) return res.status(400).json({ error: 'sig required' });
+  if (!sig) throw new ValidationError('sig required');
   res.json(await resolveException(sig, action || 'ACK'));
 }));
 
 // Register an unknown tag into the asset master (resolves its exception too).
 app.post('/api/exceptions/register', wrap(async (req, res) => {
-  const r = await registerAsset(req.body || {});
-  if (r.error) return res.status(400).json({ error: r.error });
-  res.json(r);
+  res.json(await registerAsset(req.body || {}));
 }));
 
 // Raw movement-log count (to visualize data flowing in via Kafka -> consumer).
 app.get('/api/movements/count', wrap(async (req, res) => {
-  res.json({ count: await countLogs(req.query.date) });
+  res.json({ count: await countLogs(parseDateParam(req.query.date)) });
 }));
 
 // Run the grouping pipeline over persisted logs for a date, then store activities.
 app.post('/api/grouping/run', wrap(async (req, res) => {
-  const date = req.query.date || req.body?.date || null;
+  const date = parseDateParam(req.query.date ?? req.body?.date);
   const logs = await getLogsByDate(date);
   const events = await getPurposeEvents(date);
   const assetByTag = await getAssetByTag(); // DB master incl. registered tags
@@ -115,55 +117,51 @@ app.post('/api/grouping/run', wrap(async (req, res) => {
 }));
 
 app.get('/api/activities', wrap(async (req, res) => {
-  res.json(await getActivities({ date: req.query.date, status: req.query.status }));
+  res.json(await getActivities({ date: parseDateParam(req.query.date), status: req.query.status }));
 }));
 
 app.get('/api/activities/:id', wrap(async (req, res) => {
   const a = await getActivity(req.params.id);
-  if (!a) return res.status(404).json({ error: 'not found' });
+  if (!a) throw new NotFoundError('activity not found');
   res.json(a);
 }));
 
 app.post('/api/activities/:id/confirm', wrap(async (req, res) => {
   const a = await confirmActivity(req.params.id, req.body?.type);
-  if (!a) return res.status(404).json({ error: 'not found' });
+  if (!a) throw new NotFoundError('activity not found');
   res.json(a);
 }));
 
 app.post('/api/activities/:id/reject', wrap(async (req, res) => {
   const a = await rejectActivity(req.params.id);
-  if (!a) return res.status(404).json({ error: 'not found' });
+  if (!a) throw new NotFoundError('activity not found');
   res.json(a);
 }));
 
 // Split an activity: move selected assetIds into a new activity.
 app.post('/api/activities/:id/split', wrap(async (req, res) => {
-  const r = await splitActivity(req.params.id, req.body?.assetIds);
-  if (r.error) return res.status(400).json({ error: r.error });
-  res.json(r);
+  res.json(await splitActivity(req.params.id, req.body?.assetIds));
 }));
 
 // Skip an unknown-tag item out of an activity (bad read / not registering it).
 app.post('/api/activities/:id/skip-item', wrap(async (req, res) => {
   const { rfidTag } = req.body || {};
-  if (!rfidTag) return res.status(400).json({ error: 'rfidTag required' });
+  if (!rfidTag) throw new ValidationError('rfidTag required');
   res.json(await skipActivityItem(req.params.id, rfidTag));
 }));
 
 // Merge multiple activities into the first id.
 app.post('/api/activities/merge', wrap(async (req, res) => {
-  const r = await mergeActivities(req.body?.ids);
-  if (r.error) return res.status(400).json({ error: r.error });
-  res.json(r);
+  res.json(await mergeActivities(req.body?.ids));
 }));
 
 app.get('/api/movements/outstanding', wrap(async (req, res) => {
-  res.json(await getOutstanding(req.query.date));
+  res.json(await getOutstanding(parseDateParam(req.query.date)));
 }));
 
 // On-hand inventory per UPN (IN/RETURN = +1, OUT = -1).
 app.get('/api/inventory', wrap(async (req, res) => {
-  res.json(await getInventory(req.query.date));
+  res.json(await getInventory(parseDateParam(req.query.date)));
 }));
 
 // Device/asset registry + per-asset detail with movement history.
@@ -174,17 +172,44 @@ app.get('/api/assets', wrap(async (req, res) => {
 
 app.get('/api/assets/:ref', wrap(async (req, res) => {
   const a = await getAssetDetail(req.params.ref);
-  if (!a) return res.status(404).json({ error: 'asset not found' });
+  if (!a) throw new NotFoundError('asset not found');
   res.json(a);
 }));
 
 app.get('/api/summary', wrap(async (req, res) => {
-  res.json(await getSummary(req.query.date));
+  res.json(await getSummary(parseDateParam(req.query.date)));
 }));
 
-app.listen(config.port, () => console.log(`RFID grouping API on http://localhost:${config.port}`));
+app.use((_req, res) => res.status(404).json({ error: 'route not found' }));
+
+const statusOf = (v) => (Number.isInteger(v) && v >= 400 && v <= 599 ? v : null);
+
+// Single place where a failure becomes a response: 4xx for client mistakes,
+// 500 (details logged server-side only) for anything unexpected.
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  // HttpError carries `status`; express.json() body-parse failures carry `statusCode`.
+  const status = statusOf(err.status) ?? statusOf(err.statusCode) ?? 500;
+  if (status >= 500) console.error('[api] unhandled error:', err);
+  else console.warn(`[api] ${status}: ${err.message}`);
+  res.status(status).json({ error: status >= 500 ? 'internal server error' : err.message });
+});
+
+const server = app.listen(config.port, () =>
+  console.log(`RFID grouping API on http://localhost:${config.port}`)
+);
+server.on('error', (e) => {
+  console.error('failed to start HTTP server:', e);
+  process.exit(1);
+});
 
 // Start the Kafka consumer in-process (non-fatal: API still serves if Kafka is down).
 startConsumer()
   .then(() => console.log('Kafka consumer started (topic: movement-logs)'))
-  .catch((e) => console.error('⚠ Kafka consumer not started:', e.message));
+  .catch((e) => console.error('⚠ Kafka consumer not started:', e));
+
+process.on('unhandledRejection', (reason) => console.error('unhandled rejection:', reason));
+process.on('uncaughtException', (e) => {
+  console.error('uncaught exception:', e);
+  process.exit(1);
+});

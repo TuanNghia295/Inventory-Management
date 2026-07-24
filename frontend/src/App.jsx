@@ -22,7 +22,24 @@ export default function App() {
   const [summary, setSummary] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
   const [mergeSel, setMergeSel] = useState(() => new Set());
+
+  // Runs an action, surfacing any failure in the error banner and always
+  // clearing `busy` — a rejected request must never leave the UI locked.
+  async function run(fn, { blocking = true } = {}) {
+    setError('');
+    if (blocking) setBusy(true);
+    try {
+      await fn();
+    } catch (e) {
+      console.error(e);
+      setMessage('');
+      setError(e.message || String(e));
+    } finally {
+      if (blocking) setBusy(false);
+    }
+  }
 
   async function load() {
     const [acts, out, sum, inv, rec, exc] = await Promise.all([
@@ -39,7 +56,7 @@ export default function App() {
     setInventory(inv);
     setReconcile(rec);
     setExceptions(exc);
-    loadAssets();
+    await loadAssets();
   }
 
   async function loadAssets() {
@@ -49,36 +66,45 @@ export default function App() {
 
   async function openAsset(ref) {
     setAssetDetail({ loading: true });
-    const d = await api.asset(ref);
-    setAssetDetail(d);
+    try {
+      setAssetDetail(await api.asset(ref));
+    } catch (e) {
+      console.error(e);
+      setAssetDetail({ error: e.message });
+    }
   }
 
   useEffect(() => {
-    load();
+    run(load);
   }, []);
 
   // Refetch device list when search / filter / page changes (debounced).
   useEffect(() => {
-    const id = setTimeout(loadAssets, 250);
+    const id = setTimeout(() => run(loadAssets, { blocking: false }), 250);
     return () => clearTimeout(id);
   }, [assetQuery, assetStatus, assetPage]);
 
   // Reset to page 1 whenever the search text or status filter changes.
   useEffect(() => { setAssetPage(1); }, [assetQuery, assetStatus]);
 
-  async function onConfirm(id, type) {
-    await api.confirm(id, type);
-    load();
+  function onConfirm(id, type) {
+    return run(async () => {
+      await api.confirm(id, type);
+      await load();
+    });
   }
-  async function onReject(id) {
-    await api.reject(id);
-    load();
+  function onReject(id) {
+    return run(async () => {
+      await api.reject(id);
+      await load();
+    });
   }
-  async function onSplit(id, assetIds) {
-    const r = await api.split(id, assetIds);
-    if (r.error) return setMessage('✕ ' + t('msgSplitFail', { e: r.error }));
-    setMessage('✓ ' + t('msgSplit', { n: r.created.items.length, type: r.created.typeSuggested }));
-    load();
+  function onSplit(id, assetIds) {
+    return run(async () => {
+      const r = await api.split(id, assetIds);
+      setMessage('✓ ' + t('msgSplit', { n: r.created.items.length, type: r.created.typeSuggested }));
+      await load();
+    });
   }
   function toggleMerge(id) {
     setMergeSel((prev) => {
@@ -87,13 +113,14 @@ export default function App() {
       return next;
     });
   }
-  async function onMerge() {
+  function onMerge() {
     const ids = [...mergeSel];
-    const r = await api.merge(ids);
-    setMergeSel(new Set());
-    if (r.error) return setMessage('✕ ' + t('msgMergeFail', { e: r.error }));
-    setMessage('✓ ' + t('msgMerged', { n: ids.length, type: r.merged.typeSuggested, pct: Math.round(r.merged.confidence * 100) }));
-    load();
+    return run(async () => {
+      const r = await api.merge(ids);
+      setMergeSel(new Set());
+      setMessage('✓ ' + t('msgMerged', { n: ids.length, type: r.merged.typeSuggested, pct: Math.round(r.merged.confidence * 100) }));
+      await load();
+    });
   }
 
   // Wait for the async consumer to persist a whole burst of published logs.
@@ -112,62 +139,67 @@ export default function App() {
     }
   }
 
-  async function onSimulate() {
-    setBusy(true);
-    setMessage(t('msgPublishing'));
-    const { published } = await api.simulate();
-    await waitForLogs(summary?.rawLogs ?? 0);
-    await load();
-    setMessage('✓ ' + t('msgIngested', { n: published }));
-    setBusy(false);
+  function onSimulate() {
+    return run(async () => {
+      setMessage(t('msgPublishing'));
+      const { published } = await api.simulate();
+      await waitForLogs(summary?.rawLogs ?? 0);
+      await load();
+      setMessage('✓ ' + t('msgIngested', { n: published }));
+    });
   }
 
-  async function onGenerate() {
-    setBusy(true);
-    setMessage(t('msgGenerating'));
-    const { published } = await api.generate(3);
-    await waitForLogs(summary?.rawLogs ?? 0);
-    await api.regroup();
-    await load();
-    setMessage('✓ ' + t('msgIngested', { n: published }));
-    setBusy(false);
+  function onGenerate() {
+    return run(async () => {
+      setMessage(t('msgGenerating'));
+      const { published } = await api.generate(3);
+      await waitForLogs(summary?.rawLogs ?? 0);
+      await api.regroup();
+      await load();
+      setMessage('✓ ' + t('msgIngested', { n: published }));
+    });
   }
 
-  async function onAnomaly() {
-    setBusy(true);
-    setMessage(t('msgAnomaly'));
-    const before = summary?.rawLogs ?? 0;
-    const { published } = await api.anomaly();
-    await waitForLogs(before);
-    await api.regroup();
-    await load();
-    setShowExc(true); // surface the exceptions modal right away
-    setMessage('✓ ' + t('msgAnomalyDone', { n: published }));
-    setBusy(false);
+  function onAnomaly() {
+    return run(async () => {
+      setMessage(t('msgAnomaly'));
+      const before = summary?.rawLogs ?? 0;
+      const { published } = await api.anomaly();
+      await waitForLogs(before);
+      await api.regroup();
+      await load();
+      setShowExc(true); // surface the exceptions modal right away
+      setMessage('✓ ' + t('msgAnomalyDone', { n: published }));
+    });
   }
 
-  async function onResolveException(sig) {
-    await api.resolveException(sig, 'ACK');
-    setExceptions(await api.exceptions());
+  function onResolveException(sig) {
+    return run(async () => {
+      await api.resolveException(sig, 'ACK');
+      setExceptions(await api.exceptions());
+    });
   }
-  async function onRegisterTag(payload) {
-    const r = await api.registerTag(payload);
-    if (r.error) return setMessage('✕ ' + r.error);
-    setMessage('✓ ' + t('msgRegistered', { tag: payload.rfidTag }));
-    await load(); // refresh activities (tag info updates immediately) + exceptions
+  function onRegisterTag(payload) {
+    return run(async () => {
+      await api.registerTag(payload);
+      setMessage('✓ ' + t('msgRegistered', { tag: payload.rfidTag }));
+      await load(); // refresh activities (tag info updates immediately) + exceptions
+    });
   }
-  async function onSkipItem(activityId, rfidTag) {
-    await api.skipItem(activityId, rfidTag);
-    await load();
+  function onSkipItem(activityId, rfidTag) {
+    return run(async () => {
+      await api.skipItem(activityId, rfidTag);
+      await load();
+    });
   }
 
-  async function onGroup() {
-    setBusy(true);
-    setMessage(t('msgGrouping'));
-    const res = await api.regroup();
-    await load();
-    setMessage('✓ ' + t('msgGrouped', { d: res.stats?.duplicatesRemoved ?? 0, n: res.activities }));
-    setBusy(false);
+  function onGroup() {
+    return run(async () => {
+      setMessage(t('msgGrouping'));
+      const res = await api.regroup();
+      await load();
+      setMessage('✓ ' + t('msgGrouped', { d: res.stats?.duplicatesRemoved ?? 0, n: res.activities }));
+    });
   }
 
   const raw = summary?.rawLogs ?? 0;
@@ -216,6 +248,7 @@ export default function App() {
         </div>
       </div>
       {message && <div className="banner">{message}</div>}
+      {error && <div className="banner error">✕ {error}</div>}
 
       {exceptions.length > 0 && (
         <button className="exc-alert" onClick={() => setShowExc(true)}>

@@ -1,22 +1,24 @@
 // PostgreSQL data-access for movement logs and activities.
 
-import { query } from './db/pool.js';
+import { query, withTransaction } from './db/pool.js';
 import { suggestType } from './pipeline/suggestType.js';
+import { NotFoundError, ValidationError } from './errors.js';
+import { validateLog } from './validate.js';
 
 // Re-run the rule-based type suggestion from persisted activity_items.
 function clusterFromItems(items) {
   return { pairs: items.map((it) => ({ asset: { category: it.category }, durationMin: it.durationMin })) };
 }
 
-async function rescoreActivity(id) {
-  const { rows: items } = await query(
+async function rescoreActivity(id, q = query) {
+  const { rows: items } = await q(
     `SELECT category, duration_min AS "durationMin" FROM activity_item WHERE activity_id=$1`,
     [id]
   );
   if (items.length === 0) return;
   const { type, confidence, scores } = suggestType(clusterFromItems(items));
   // Split/merge re-derives type from item categories -> rule-based source.
-  await query(
+  await q(
     `UPDATE activity
      SET type_suggested=$2, confidence=$3, scores=$4,
          type_source='RULE', linked_event_id=NULL,
@@ -69,6 +71,7 @@ export async function insertPurposeEvent(ev) {
 
 // --- Raw movement logs (written by the Kafka consumer) ---
 export async function insertLog(log) {
+  validateLog(log);
   const ingestKey = `${log.rfidTag}|${log.gate}|${log.direction}|${log.ts}`;
   await query(
     `INSERT INTO movement_log (rfid_tag, direction, gate, upn, ts, ingest_key)
@@ -91,12 +94,18 @@ export async function getLogsByDate(date) {
 
 // --- Persist grouping result (activities + items) ---
 export async function saveGrouping(result) {
+  // One transaction: a failure part-way through must not leave the pending set
+  // deleted-but-not-rebuilt, or activities without their items.
+  return withTransaction((q) => persistGrouping(result, q));
+}
+
+async function persistGrouping(result, q) {
   // A grouping run re-derives the full current PENDING set from the logs, so
   // clear stale PENDING activities first (keep CONFIRMED/REJECTED as history).
   // Prevents an asset from lingering in superseded pending activities.
-  await query(`DELETE FROM activity WHERE status = 'PENDING_REVIEW'`);
+  await q(`DELETE FROM activity WHERE status = 'PENDING_REVIEW'`);
   for (const a of result.activities) {
-    await query(
+    await q(
       `INSERT INTO activity (id, activity_date, upn, gate, type_suggested, confidence, status, scores, type_source, linked_event_id)
        VALUES ($1,$2,$3,$4,$5,$6,'PENDING_REVIEW',$7,$8,$9)
        ON CONFLICT (id) DO UPDATE SET
@@ -108,9 +117,9 @@ export async function saveGrouping(result) {
       [a.id, a.activityDate, a.upn, a.gate, a.typeSuggested, a.confidence,
        JSON.stringify(a.scores), a.typeSource ?? 'RULE', a.linkedEventId ?? null]
     );
-    await query(`DELETE FROM activity_item WHERE activity_id = $1`, [a.id]);
+    await q(`DELETE FROM activity_item WHERE activity_id = $1`, [a.id]);
     for (const it of a.items) {
-      await query(
+      await q(
         `INSERT INTO activity_item
            (activity_id, asset_ref, asset_name, category, out_ts, out_gate, return_ts, return_gate, duration_min, pair_status)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
@@ -124,7 +133,7 @@ export async function saveGrouping(result) {
   for (const e of result.exceptions ?? []) {
     const sig = `${e.type}|${e.rfidTag}|${e.ts ?? ''}`;
     sigs.push(sig);
-    await query(
+    await q(
       `INSERT INTO movement_exception (type, rfid_tag, asset_ref, asset_name, upn, gate, ts, detail, sig)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (sig) DO UPDATE SET
@@ -134,8 +143,8 @@ export async function saveGrouping(result) {
     );
   }
   // Drop exceptions no longer detected (underlying data was fixed).
-  if (sigs.length) await query(`DELETE FROM movement_exception WHERE sig <> ALL($1)`, [sigs]);
-  else await query(`DELETE FROM movement_exception`);
+  if (sigs.length) await q(`DELETE FROM movement_exception WHERE sig <> ALL($1)`, [sigs]);
+  else await q(`DELETE FROM movement_exception`);
   return result;
 }
 
@@ -150,54 +159,62 @@ export async function getExceptions() {
   return rows.map((r) => ({ ...r, ts: r.ts ? new Date(r.ts).toISOString() : null }));
 }
 
-export async function resolveException(sig, action = 'ACK') {
-  const { rowCount } = await query(
+export async function resolveException(sig, action = 'ACK', q = query) {
+  const { rowCount } = await q(
     `UPDATE movement_exception SET resolved = true, resolved_action = $2, resolved_at = now() WHERE sig = $1`,
     [sig, action]
   );
-  return { ok: rowCount > 0 };
+  if (rowCount === 0) throw new NotFoundError(`exception ${sig} not found`);
+  return { ok: true };
 }
 
 // Register an unknown tag into the asset master, then resolve its exception.
 export async function registerAsset({ rfidTag, name, category, upn, sig }) {
-  if (!rfidTag) return { error: 'rfidTag required' };
-  if (upn) {
-    await query(`INSERT INTO upn (upn, description) VALUES ($1,$2) ON CONFLICT (upn) DO NOTHING`,
-      [upn, name ?? null]);
-  }
-  const assetRef = `AX-${rfidTag}`.slice(0, 20);
-  const finalName = name || rfidTag;
-  const finalCat = category || 'IT';
-  await query(
-    `INSERT INTO asset (rfid_tag, asset_ref, upn, name, category)
-     VALUES ($1,$2,$3,$4,$5)
-     ON CONFLICT (rfid_tag) DO UPDATE SET
-       name = EXCLUDED.name, category = EXCLUDED.category, upn = EXCLUDED.upn`,
-    [rfidTag, assetRef, upn ?? null, finalName, finalCat]
-  );
-  // Immediately upgrade any activity items still showing this tag as Unknown.
-  await query(
-    `UPDATE activity_item SET asset_ref = $2, asset_name = $3, category = $4
-     WHERE category = 'Unknown' AND asset_name = $1`,
-    [rfidTag, assetRef, finalName, finalCat]
-  );
-  if (sig) await resolveException(sig, 'REGISTER');
-  return { ok: true, assetRef };
+  if (!rfidTag) throw new ValidationError('rfidTag required');
+  return withTransaction(async (q) => {
+    if (upn) {
+      await q(`INSERT INTO upn (upn, description) VALUES ($1,$2) ON CONFLICT (upn) DO NOTHING`,
+        [upn, name ?? null]);
+    }
+    const assetRef = `AX-${rfidTag}`.slice(0, 20);
+    const finalName = name || rfidTag;
+    const finalCat = category || 'IT';
+    await q(
+      `INSERT INTO asset (rfid_tag, asset_ref, upn, name, category)
+       VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (rfid_tag) DO UPDATE SET
+         name = EXCLUDED.name, category = EXCLUDED.category, upn = EXCLUDED.upn`,
+      [rfidTag, assetRef, upn ?? null, finalName, finalCat]
+    );
+    // Immediately upgrade any activity items still showing this tag as Unknown.
+    await q(
+      `UPDATE activity_item SET asset_ref = $2, asset_name = $3, category = $4
+       WHERE category = 'Unknown' AND asset_name = $1`,
+      [rfidTag, assetRef, finalName, finalCat]
+    );
+    if (sig) await resolveException(sig, 'REGISTER', q);
+    return { ok: true, assetRef };
+  });
 }
 
 // Skip (remove) an unknown-tag item from an activity; drop the activity if empty.
 export async function skipActivityItem(activityId, tag) {
-  await query(
-    `DELETE FROM activity_item WHERE activity_id = $1 AND asset_name = $2 AND category = 'Unknown'`,
-    [activityId, tag]
-  );
-  const { rows } = await query(`SELECT COUNT(*)::int AS n FROM activity_item WHERE activity_id = $1`, [activityId]);
-  if (rows[0].n === 0) {
-    await query(`DELETE FROM activity WHERE id = $1`, [activityId]);
-    return { deleted: true };
-  }
-  await rescoreActivity(activityId);
-  return { ok: true, activity: await getActivity(activityId) };
+  return withTransaction(async (q) => {
+    const { rowCount } = await q(
+      `DELETE FROM activity_item WHERE activity_id = $1 AND asset_name = $2 AND category = 'Unknown'`,
+      [activityId, tag]
+    );
+    if (rowCount === 0) {
+      throw new NotFoundError(`no unknown item ${tag} in activity ${activityId}`);
+    }
+    const { rows } = await q(`SELECT COUNT(*)::int AS n FROM activity_item WHERE activity_id = $1`, [activityId]);
+    if (rows[0].n === 0) {
+      await q(`DELETE FROM activity WHERE id = $1`, [activityId]);
+      return { deleted: true };
+    }
+    await rescoreActivity(activityId, q);
+    return { ok: true, activity: await getActivity(activityId, q) };
+  });
 }
 
 // Asset master as a { rfidTag -> {assetId,name,category} } map (from DB, incl. registered).
@@ -223,18 +240,18 @@ export async function getActivities({ date, status } = {}) {
   return out;
 }
 
-export async function getActivity(id) {
-  const { rows } = await query(
+export async function getActivity(id, q = query) {
+  const { rows } = await q(
     `SELECT a.*, pe.ref AS linked_event_ref
      FROM activity a LEFT JOIN purpose_event pe ON pe.id = a.linked_event_id
      WHERE a.id = $1`,
     [id]
   );
-  return rows[0] ? hydrate(rows[0]) : null;
+  return rows[0] ? hydrate(rows[0], q) : null;
 }
 
-async function hydrate(a) {
-  const { rows: items } = await query(
+async function hydrate(a, q = query) {
+  const { rows: items } = await q(
     `SELECT asset_ref AS "assetId", asset_name AS "assetName", category,
             out_ts AS "outTs", out_gate AS "outGate",
             return_ts AS "returnTs", return_gate AS "returnGate",
@@ -260,75 +277,83 @@ async function hydrate(a) {
 }
 
 export async function confirmActivity(id, type) {
-  const a = await getActivity(id);
-  if (!a) return null;
-  const finalType = type || a.typeSuggested;
-  const action = type && type !== a.typeSuggested ? 'EDIT_TYPE' : 'CONFIRM';
-  await query(
-    `UPDATE activity SET type_confirmed=$2, status='CONFIRMED', reviewed_at=now() WHERE id=$1`,
-    [id, finalType]
-  );
-  await query(
-    `INSERT INTO activity_feedback (activity_id, old_type, new_type, action) VALUES ($1,$2,$3,$4)`,
-    [id, a.typeSuggested, finalType, action]
-  );
-  return getActivity(id);
+  return withTransaction(async (q) => {
+    const a = await getActivity(id, q);
+    if (!a) return null;
+    const finalType = type || a.typeSuggested;
+    const action = type && type !== a.typeSuggested ? 'EDIT_TYPE' : 'CONFIRM';
+    await q(
+      `UPDATE activity SET type_confirmed=$2, status='CONFIRMED', reviewed_at=now() WHERE id=$1`,
+      [id, finalType]
+    );
+    await q(
+      `INSERT INTO activity_feedback (activity_id, old_type, new_type, action) VALUES ($1,$2,$3,$4)`,
+      [id, a.typeSuggested, finalType, action]
+    );
+    return getActivity(id, q);
+  });
 }
 
 export async function rejectActivity(id) {
-  const a = await getActivity(id);
-  if (!a) return null;
-  await query(`UPDATE activity SET status='REJECTED', reviewed_at=now() WHERE id=$1`, [id]);
-  await query(
-    `INSERT INTO activity_feedback (activity_id, old_type, action) VALUES ($1,$2,'REJECT')`,
-    [id, a.typeSuggested]
-  );
-  return getActivity(id);
+  return withTransaction(async (q) => {
+    const a = await getActivity(id, q);
+    if (!a) return null;
+    await q(`UPDATE activity SET status='REJECTED', reviewed_at=now() WHERE id=$1`, [id]);
+    await q(
+      `INSERT INTO activity_feedback (activity_id, old_type, action) VALUES ($1,$2,'REJECT')`,
+      [id, a.typeSuggested]
+    );
+    return getActivity(id, q);
+  });
 }
 
 // Split: move selected assets out of an activity into a new one; rescore both.
 export async function splitActivity(id, assetIds) {
-  const a = await getActivity(id);
-  if (!a) return { error: 'not found' };
-  const ids = new Set(assetIds || []);
-  const moved = a.items.filter((it) => ids.has(it.assetId));
-  const remaining = a.items.filter((it) => !ids.has(it.assetId));
-  if (moved.length === 0) return { error: 'no assets selected' };
-  if (remaining.length === 0) return { error: 'cannot split all assets out' };
+  return withTransaction(async (q) => {
+    const a = await getActivity(id, q);
+    if (!a) throw new NotFoundError(`activity ${id} not found`);
+    const ids = new Set(assetIds || []);
+    const moved = a.items.filter((it) => ids.has(it.assetId));
+    const remaining = a.items.filter((it) => !ids.has(it.assetId));
+    if (moved.length === 0) throw new ValidationError('no assets selected');
+    if (remaining.length === 0) throw new ValidationError('cannot split all assets out');
 
-  const newId = `${id}-S${Date.now().toString(36)}`.slice(0, 60);
-  await query(
-    `INSERT INTO activity (id, activity_date, upn, gate, type_suggested, confidence, status)
-     VALUES ($1,$2,$3,$4,'Other',0,'PENDING_REVIEW')`,
-    [newId, a.activityDate, a.upn, a.gate]
-  );
-  await query(
-    `UPDATE activity_item SET activity_id=$1 WHERE activity_id=$2 AND asset_ref = ANY($3)`,
-    [newId, id, moved.map((m) => m.assetId)]
-  );
-  await rescoreActivity(id);
-  await rescoreActivity(newId);
-  await query(
-    `INSERT INTO activity_feedback (activity_id, action) VALUES ($1,'SPLIT'),($2,'SPLIT')`,
-    [id, newId]
-  );
-  return { source: await getActivity(id), created: await getActivity(newId) };
+    const newId = `${id}-S${Date.now().toString(36)}`.slice(0, 60);
+    await q(
+      `INSERT INTO activity (id, activity_date, upn, gate, type_suggested, confidence, status)
+       VALUES ($1,$2,$3,$4,'Other',0,'PENDING_REVIEW')`,
+      [newId, a.activityDate, a.upn, a.gate]
+    );
+    await q(
+      `UPDATE activity_item SET activity_id=$1 WHERE activity_id=$2 AND asset_ref = ANY($3)`,
+      [newId, id, moved.map((m) => m.assetId)]
+    );
+    await rescoreActivity(id, q);
+    await rescoreActivity(newId, q);
+    await q(
+      `INSERT INTO activity_feedback (activity_id, action) VALUES ($1,'SPLIT'),($2,'SPLIT')`,
+      [id, newId]
+    );
+    return { source: await getActivity(id, q), created: await getActivity(newId, q) };
+  });
 }
 
 // Merge: fold all items from other activities into the first; rescore; delete others.
 export async function mergeActivities(activityIds) {
   const list = [...new Set(activityIds || [])];
-  if (list.length < 2) return { error: 'need at least 2 activities' };
-  const [target, ...rest] = list;
-  const t = await getActivity(target);
-  if (!t) return { error: 'target not found' };
-  for (const other of rest) {
-    await query(`UPDATE activity_item SET activity_id=$1 WHERE activity_id=$2`, [target, other]);
-    await query(`INSERT INTO activity_feedback (activity_id, action) VALUES ($1,'MERGE')`, [other]);
-    await query(`DELETE FROM activity WHERE id=$1`, [other]);
-  }
-  await rescoreActivity(target);
-  return { merged: await getActivity(target), removed: rest };
+  if (list.length < 2) throw new ValidationError('need at least 2 activities');
+  return withTransaction(async (q) => {
+    const [target, ...rest] = list;
+    const t = await getActivity(target, q);
+    if (!t) throw new NotFoundError(`activity ${target} not found`);
+    for (const other of rest) {
+      await q(`UPDATE activity_item SET activity_id=$1 WHERE activity_id=$2`, [target, other]);
+      await q(`INSERT INTO activity_feedback (activity_id, action) VALUES ($1,'MERGE')`, [other]);
+      await q(`DELETE FROM activity WHERE id=$1`, [other]);
+    }
+    await rescoreActivity(target, q);
+    return { merged: await getActivity(target, q), removed: rest };
+  });
 }
 
 export async function getOutstanding(date) {
