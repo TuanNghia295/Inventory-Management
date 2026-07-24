@@ -18,7 +18,7 @@ export const api = {
       body: JSON.stringify(payload),
     }).then(j),
   skipItem: (id, rfidTag) =>
-    fetch(`/api/activities/${id}/skip-item`, {
+    fetch(`/api/activities/${encodeURIComponent(id)}/skip-item`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rfidTag }),
     }).then(j),
@@ -30,21 +30,21 @@ export const api = {
     p.set('pageSize', pageSize);
     return fetch(`/api/assets?${p}`).then(j);
   },
-  asset: (ref) => fetch(`/api/assets/${ref}`).then(j),
+  asset: (ref) => fetch(`/api/assets/${encodeURIComponent(ref)}`).then(j),
   rawCount: () => fetch('/api/movements/count').then(j),
   simulate: () => fetch('/api/demo/simulate', { method: 'POST' }).then(j),
-  generate: (count = 3) => fetch(`/api/demo/generate?count=${count}`, { method: 'POST' }).then(j),
+  generate: (count = 3) => fetch(`/api/demo/generate?count=${encodeURIComponent(count)}`, { method: 'POST' }).then(j),
   anomaly: () => fetch('/api/demo/anomaly', { method: 'POST' }).then(j),
   regroup: () => fetch('/api/grouping/run', { method: 'POST' }).then(j),
   confirm: (id, type) =>
-    fetch(`/api/activities/${id}/confirm`, {
+    fetch(`/api/activities/${encodeURIComponent(id)}/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type }),
     }).then(j),
-  reject: (id) => fetch(`/api/activities/${id}/reject`, { method: 'POST' }).then(j),
+  reject: (id) => fetch(`/api/activities/${encodeURIComponent(id)}/reject`, { method: 'POST' }).then(j),
   split: (id, assetIds) =>
-    fetch(`/api/activities/${id}/split`, {
+    fetch(`/api/activities/${encodeURIComponent(id)}/split`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ assetIds }),

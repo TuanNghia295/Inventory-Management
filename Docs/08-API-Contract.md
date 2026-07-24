@@ -4,6 +4,13 @@ Backend: `backend/src/server.js` · Frontend: `frontend/src/{App.jsx,api.js,i18n
 
 ## 1. Hợp đồng REST
 
+> **Xác thực & giới hạn:** khi `API_KEY` được cấu hình (bắt buộc với
+> `NODE_ENV=production`), mọi route `/api` trừ `/api/health` yêu cầu header
+> `X-API-Key`; sai key → `401`. Các route `/api/demo/*` chỉ tồn tại khi
+> `ENABLE_DEMO_ROUTES` bật (mặc định: chỉ ở development) → `404` nếu tắt.
+> Tham số `date` phải là `YYYY-MM-DD`, `status`/`type` phải thuộc tập cho phép,
+> `ids`/`assetIds` tối đa 100 phần tử — sai định dạng trả `400`.
+
 ### Nạp dữ liệu & demo
 | Method | Đường dẫn | Mô tả |
 |--------|-----------|-------|
