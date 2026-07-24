@@ -76,6 +76,10 @@ h2.hl.danger .hl-count { background: var(--red); }
   border: 1px solid var(--line); background: var(--surface);
   color: var(--text); font-size: 14px;
 }
+.banner.error {
+  border-color: var(--red); color: var(--red);
+  background: color-mix(in srgb, var(--red) 6%, transparent);
+}
 
 .empty { color: var(--muted); font-size: 14px; }
 
