@@ -4,6 +4,7 @@
 import { kafka, TOPIC } from './client.js';
 import { config } from '../config.js';
 import { insertLog } from '../repo.js';
+import { parseMovementLog } from '../validate.js';
 
 export async function startConsumer() {
   const consumer = kafka.consumer({ groupId: config.kafka.groupId });
@@ -15,7 +16,8 @@ export async function startConsumer() {
   await consumer.run({
     eachMessage: async ({ topic, partition, message }) => {
       try {
-        const log = JSON.parse(message.value.toString());
+        const log = parseMovementLog(JSON.parse(message.value.toString()));
+        if (!log) throw new Error('malformed movement log');
         await insertLog(log); // idempotent via ingest_key
         count += 1;
         console.log(

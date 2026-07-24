@@ -86,6 +86,20 @@ cd backend && npm test
 | GET  | `/api/movements/outstanding` | Assets out without a return |
 | GET  | `/api/summary` | Counts |
 
+## Security
+
+| Setting | Default | Effect |
+|---|---|---|
+| `API_KEY` | empty (dev) | When set, every `/api` route except `/api/health` requires the `X-API-Key` header. **Required** when `NODE_ENV=production`. |
+| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowlist; other origins get no CORS headers. Empty in production = no cross-origin browser access. |
+| `ENABLE_DEMO_ROUTES` | on in dev, off in prod | `/api/demo/*` write data into Kafka/Postgres — they return 404 when disabled. |
+| `MAX_INGEST_BATCH` | `5000` | Cap on logs per `POST /api/movements/ingest`. |
+
+All request bodies and query params are validated (`backend/src/validate.js`); the API
+returns a generic `500` message and logs details server-side. The browser bundle cannot
+hold `API_KEY` secretly — put an authenticating proxy in front of the API when exposing
+the UI beyond localhost.
+
 ## Notes
 - Backend runs on the **host**; Postgres + Kafka run in **Docker** (Kafka advertises
   `localhost:9092`). Ingest is **idempotent** (`ingest_key = tag|gate|dir|ts`) so replays
