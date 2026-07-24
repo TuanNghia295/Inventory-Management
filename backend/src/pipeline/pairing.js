@@ -3,13 +3,25 @@
 // IN is an independent stock-in; RETURN with no open OUT is an orphan.
 
 import { ASSET_BY_TAG } from '../data/assets.js';
+import { diffMinutes, sortByTime } from '../utils/time.js';
+
+const exception = (type, { rfidTag, asset, upn, gate, ts, detail }) => ({
+  type,
+  rfidTag,
+  assetRef: asset?.assetId ?? null,
+  assetName: asset?.name ?? rfidTag,
+  upn: upn ?? null,
+  gate,
+  ts,
+  detail,
+});
 
 export function buildPairs(logs, assetByTag = ASSET_BY_TAG) {
   const open = new Map(); // rfidTag -> pair
   const pairs = [];
   let seq = 1;
 
-  for (const log of [...logs].sort((a, b) => new Date(a.ts) - new Date(b.ts))) {
+  for (const log of sortByTime(logs)) {
     const asset = assetByTag[log.rfidTag] || { name: log.rfidTag, category: 'Unknown' };
     switch (log.direction) {
       case 'OUT': {
@@ -34,7 +46,7 @@ export function buildPairs(logs, assetByTag = ASSET_BY_TAG) {
         if (pair) {
           pair.returnTs = log.ts;
           pair.returnGate = log.gate;
-          pair.durationMin = Math.round((new Date(log.ts) - new Date(pair.outTs)) / 60000);
+          pair.durationMin = Math.round(diffMinutes(pair.outTs, log.ts));
           pair.status = 'CLOSED';
           open.delete(log.rfidTag);
         } else {
@@ -76,37 +88,34 @@ export function detectExceptions(logs, pairs, assetByTag = ASSET_BY_TAG) {
     if ((log.direction === 'OUT' || log.direction === 'RETURN') &&
         !assetByTag[log.rfidTag] && !seenUnknown.has(log.rfidTag)) {
       seenUnknown.add(log.rfidTag);
-      ex.push({
-        type: 'UNKNOWN_TAG', rfidTag: log.rfidTag, assetRef: null,
-        assetName: log.rfidTag, upn: log.upn ?? null, gate: log.gate, ts: log.ts,
+      ex.push(exception('UNKNOWN_TAG', {
+        rfidTag: log.rfidTag, upn: log.upn, gate: log.gate, ts: log.ts,
         detail: `Thẻ ${log.rfidTag} không có trong danh mục asset`,
-      });
+      }));
     }
   }
 
   for (const p of pairs) {
     if (p.status === 'ORPHAN_RETURN') {
-      ex.push({
-        type: 'ORPHAN_RETURN', rfidTag: p.rfidTag, assetRef: p.asset.assetId ?? null,
-        assetName: p.asset.name, upn: p.upn ?? null, gate: p.returnGate, ts: p.returnTs,
+      ex.push(exception('ORPHAN_RETURN', {
+        rfidTag: p.rfidTag, asset: p.asset, upn: p.upn, gate: p.returnGate, ts: p.returnTs,
         detail: 'RETURN nhưng không có OUT trước đó',
-      });
+      }));
     }
   }
 
   // DOUBLE_OUT: walk each tag chronologically; an OUT while already "out"
   // (previous OUT not yet closed by a RETURN) is a double-out.
   const openCount = new Map();
-  for (const log of [...logs].sort((a, b) => new Date(a.ts) - new Date(b.ts))) {
+  for (const log of sortByTime(logs)) {
     if (log.direction === 'OUT') {
       const n = openCount.get(log.rfidTag) || 0;
       if (n >= 1) {
         const asset = assetByTag[log.rfidTag] || { name: log.rfidTag };
-        ex.push({
-          type: 'DOUBLE_OUT', rfidTag: log.rfidTag, assetRef: asset.assetId ?? null,
-          assetName: asset.name, upn: log.upn ?? null, gate: log.gate, ts: log.ts,
+        ex.push(exception('DOUBLE_OUT', {
+          rfidTag: log.rfidTag, asset, upn: log.upn, gate: log.gate, ts: log.ts,
           detail: 'OUT khi asset đang ở ngoài (chưa RETURN)',
-        });
+        }));
       }
       openCount.set(log.rfidTag, n + 1);
     } else if (log.direction === 'RETURN') {

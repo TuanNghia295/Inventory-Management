@@ -1,12 +1,14 @@
 // B2 - Deduplication (Edge Case 1: duplicate reads)
 // Same (rfidTag, gate, direction) within WINDOW_MS collapses to one event.
 
+import { byTimeAsc, sortByTime } from '../utils/time.js';
+
 export const DEDUP_WINDOW_MS = 5000;
 
 export function deduplicate(logs, windowMs = DEDUP_WINDOW_MS) {
   const sorted = [...logs].sort((a, b) => {
     const k = (a.rfidTag + a.gate + a.direction).localeCompare(b.rfidTag + b.gate + b.direction);
-    return k !== 0 ? k : new Date(a.ts) - new Date(b.ts);
+    return k !== 0 ? k : byTimeAsc()(a, b);
   });
 
   const kept = [];
@@ -27,5 +29,5 @@ export function deduplicate(logs, windowMs = DEDUP_WINDOW_MS) {
     prev = log;
   }
 
-  return { logs: kept.sort((a, b) => new Date(a.ts) - new Date(b.ts)), duplicatesRemoved: removed };
+  return { logs: sortByTime(kept), duplicatesRemoved: removed };
 }
