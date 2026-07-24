@@ -73,6 +73,24 @@ cd backend && npm test
 | S8 | Type suggestion | camera kit → Rental; IT → Internal Usage |
 | S9 | Mixed box | duplicate+OUT+RETURN+orphan+missing all bucketed |
 
+### Unit tests
+
+The rest of the suite runs without Postgres or Kafka — `src/db/pool.js` and
+`src/kafka/client.js` are module-mocked (hence `--experimental-test-module-mocks`
+in the `test` script):
+
+| File | Covers |
+|---|---|
+| `test/repo.test.js` | `src/repo.js` — SQL/params issued and row → API shape mapping |
+| `test/exceptions.test.js` | pairing exceptions (unknown tag, double-out, orphan) + purpose-event linking |
+| `test/generate.test.js` | demo log/anomaly generators |
+| `test/kafkaProducer.test.js`, `test/kafkaConsumer.test.js` | publish keying, producer reuse, message persistence |
+| `test/config.test.js` | env + `.env` resolution (child process per case) |
+
+```bash
+cd backend && npm run test:coverage
+```
+
 ## API
 
 | Method | Endpoint | Purpose |
